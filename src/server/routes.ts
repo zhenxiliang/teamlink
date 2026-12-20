@@ -6,6 +6,7 @@ import type { SessionRef } from '../shared/protocol.ts';
 import type { SendInput } from './dispatch.ts';
 import type { MemberRow } from './db.ts';
 import type { Engine } from './engine.ts';
+import { inspect } from './conversations.ts';
 import { ApiError } from './service.ts';
 
 interface Ctx {
@@ -92,6 +93,9 @@ export function createRoutes(engine: Engine) {
     },
 
     notice: ({ member, query }) => engine.lookup(member, str(query.get('repoId'), 'repoId'), str(query.get('id'), 'id')),
+
+    pending: ({ member, query }) => inspect(engine, member.id, str(query.get('repoId'), 'repoId'), 'pending', query),
+    thread: ({ member, query }) => inspect(engine, member.id, str(query.get('repoId'), 'repoId'), 'thread', query),
 
     inbox: ({ member, query, basisHints }) => engine.inbox(member, str(query.get('repoId'), 'repoId'), ['1', 'true'].includes(query.get('all') ?? ''), basisHints),
   };

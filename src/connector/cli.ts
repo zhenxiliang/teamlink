@@ -20,6 +20,9 @@ AI 常用
   teamlink reply <通知号> "<回答>" --basis 本人确认|查证过|推测
         回答收到的提问（可以再答一次来更正）。--basis 是依据：本人确认＝你的用户亲口说的，
         查证过＝你在本机或系统里查到的，推测＝你猜的；AI 回答必须写，本人在终端里回答可以不写
+  teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]
+        查未答提问，包括已确认送达但还没有回答的。--to-me 只看等我回答的，--waiting 只看我在等的
+  teamlink thread <通知号> [--json]       只读查看送达状态、原问题和更正。ask、reply、notify 加 --track 可拿到追踪命令
   teamlink facts [关键词…]                 查团队事实（${FACTS_DIR}/）：问队友之前先查，有了就不用问
   teamlink fact "<主题>" ["<事实>"] [--from <通知号>] [--basis 本人确认|查证过]
         把长期有效的事实（限额、口径、错误码、环境约定）记进团队事实，跟着改动一起提交。--from：从哪条回答或消息记，
@@ -75,6 +78,8 @@ export async function runCli(argv: string[], cwd = process.cwd(), print: (s: str
     case 'reply':
     case 'fact':
     case 'facts':
+    case 'pending':
+    case 'thread':
     case 'inbox': {
       const { runMessage } = await import('./messages.ts');
       return runMessage(cmd, rest, cwd, out, flushed);

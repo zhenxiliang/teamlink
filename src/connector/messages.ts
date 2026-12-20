@@ -44,16 +44,21 @@ async function sourceOf(root: string, cfg: RepoConfig, identity: Identity, id: s
 }
 
 export async function runMessage(
-  cmd: 'notify' | 'ask' | 'reply' | 'fact' | 'facts' | 'inbox',
+  cmd: 'notify' | 'ask' | 'reply' | 'fact' | 'facts' | 'inbox' | 'pending' | 'thread',
   rest: string[], cwd: string, out: (s: string) => void, flushed: () => Promise<void>,
 ): Promise<number> {
   // Node handles the platform's argument grammar. Rattle owns the command
   // sequence, including ask/--wait, reply attribution and fact selection.
   let fields: object = {};
+  if ((cmd === 'ask' || cmd === 'reply') && rest.includes('--track')) {
+    fields = { track: true };
+    rest = rest.filter(arg => arg !== '--track');
+  }
   if (cmd === 'notify') {
     fields = parse(cmd, () => parseArgs({ args: rest, options: {
       to: { type: 'string', multiple: true, default: [] },
       summary: { type: 'string', default: '' },
+      track: { type: 'boolean' },
       claim: { type: 'string', multiple: true, default: [] },
       type: { type: 'string' }, // old hook instructions used --type
     } }).values);
@@ -74,6 +79,20 @@ export async function runMessage(
         return { exact, lines: facts.map(factLine) };
       }
       const { root, cfg, identity } = current ??= context(cwd);
+      if (effect === 'inspect' && (cmd === 'pending' || cmd === 'thread') && value.kind === cmd) {
+        const repoId = cfg.repoId;
+        try {
+          return cmd === 'pending'
+            ? await call(cfg.server, identity, cmd, { repoId, direction: value.direction, page: value.page, limit: value.limit }, 8000)
+            : await call(cfg.server, identity, cmd, { repoId, id: value.id }, 8000);
+        } catch (e) {
+          if (e instanceof NetworkError) throw new Error('无法连接服务器，不能确认最新进度；不要把离线当作没有待答问题。');
+          if (e instanceof ClientError && e.status === 404 && e.message.includes('没有这个接口')) {
+            throw new Error('服务器还不支持对话追踪，请先更新服务器。原有收发仍可用。');
+          }
+          throw e;
+        }
+      }
       if (effect === 'known' && cmd === 'ask') {
         return relatedFacts(root, value).map(f => ({ line: factLine(f), file: f.file }));
       }

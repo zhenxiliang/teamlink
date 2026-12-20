@@ -13,6 +13,7 @@ mod hook;
 mod outgoing;
 mod facts;
 mod command;
+mod conversation;
 mod knowledge;
 mod delivery;
 mod render;
@@ -56,6 +57,7 @@ fn dispatch(op: &str, input: &V) -> Outcome {
         "delivery" => delivery::run(input),
         "knowledge" => knowledge::run(input),
         "command" => command::run(input),
+        "conversation" => conversation::run(input),
         "facts" => facts::run(input),
         "outgoing" => outgoing::run(input),
         "hook" => hook::run(input),

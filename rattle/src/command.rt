@@ -83,6 +83,15 @@ fn target<'a>(args: &'a [V], usage: &str) -> Result<(&'a str, String), Fault> {
 
 fn print(line: &str) -> Outcome { effect("print", V::from(line)) }
 
+fn report(x: &V, sent: &V) -> String {
+    let text = sent.s("text");
+    let id = sent.get("response").s("id");
+    if x.b("track") && !id.is_empty() && id.len()<=128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+        return format!("{text}\n追踪：teamlink thread {id}");
+    }
+    text.to_string()
+}
+
 fn ask(x: &V) -> Outcome {
     let opts = wait(x.a("args"), x.s("usage"))?;
     let seconds = opts.n("waitSeconds");
@@ -100,9 +109,9 @@ fn ask(x: &V) -> Outcome {
     let sent = crate::outgoing::send(obj!("type":"question", "summary":text, "to":vec![V::from(who)], "claims":V::List(vec![])))?;
     let receipt = sent.get("response");
     if seconds == 0 || receipt.nil() || !receipt.a("presence").iter().any(|v| v.b("online")) {
-        return print(sent.s("text"));
+        return print(&report(x, &sent));
     }
-    print(&format!("{}正在等回答（最多 {seconds} 秒）……", sent.s("text")))?;
+    print(&format!("{}正在等回答（最多 {seconds} 秒）……", report(x,&sent)))?;
     let recipient = receipt.get("recipients").at(0);
     let got = crate::outgoing::wait(receipt.s("id"), if recipient.nil() { who } else { recipient.str() }, seconds*1000)?;
     print(got.s("text"))?;
@@ -118,7 +127,7 @@ fn reply(x: &V) -> Outcome {
     let why = reply_basis(opts.get("value"), x.s("via"), x.s("usage"))?;
     let sent = crate::outgoing::send(obj!("type":"answer", "summary":text, "replyTo":who, "via":x.s("via"),
         "basis":why, "to":V::List(vec![]), "claims":V::List(vec![])))?;
-    print(sent.s("text"))
+    print(&report(x, &sent))
 }
 
 fn fact(x: &V) -> Outcome {
@@ -186,13 +195,14 @@ pub fn run(x: &V) -> Outcome {
             let mut claims = Vec::new();
             for c in x.a("claim") { claims.push(claim(c.str())?); }
             let sent = crate::outgoing::send(obj!("type":"message", "summary":x.s("summary"), "to":x.get("to"), "claims":claims))?;
-            print(sent.s("text"))
+            print(&report(x, &sent))
         }
         "ask" => ask(x),
         "reply" => reply(x),
         "fact" => fact(x),
         "facts" => facts(x),
         "inbox" => inbox(x),
+        "pending" | "thread" => crate::conversation::command(x),
         _ => Err(fail(400, "unknown command")),
     }
 }

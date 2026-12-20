@@ -1,0 +1,168 @@
+//! A receipt is not a reply. These projections are read-only: they neither
+//! advance delivery cursors nor clear acknowledgements, even in a new session.
+use crate::{effect, fail, render, Fault, Outcome, V};
+
+const USAGE: &str = "用法：teamlink pending [--to-me|--waiting] [--limit 1..50] [--page 1..10000] [--json]；teamlink thread <通知号> [--json]";
+
+fn number(value: &V, default: i64, max: i64) -> Result<i64, Fault> {
+    if value.nil() { return Ok(default); }
+    let text = value.str();
+    if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(fail(400, USAGE));
+    }
+    match text.parse::<i64>() {
+        Ok(n) if n >= 1 && n <= max => Ok(n),
+        _ => Err(fail(400, USAGE)),
+    }
+}
+
+pub fn query(x: &V) -> Outcome {
+    if x.s("kind") == "thread" {
+        let id = x.s("id");
+        if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(fail(400, USAGE));
+        }
+        return Ok(obj!("id":id));
+    }
+    let side = match x.s("direction") {
+        "all" => -1, "" if x.get("direction").nil() => -1,
+        "to-me" => 0, "waiting" => 1, _ => return Err(fail(400, USAGE)),
+    };
+    let page = number(x.get("page"), 1, 10000)?;
+    let limit = number(x.get("limit"), 20, 50)?;
+    Ok(obj!("side":side,"page":page,"limit":limit,"offset":(page-1)*limit))
+}
+
+fn state(row: &V) -> &'static str {
+    if !row.get("acked_at").nil() { "acknowledged" }
+    else if !row.get("delivered_at").nil() { "handed" }
+    else { "queued" }
+}
+
+fn pending(rows: &[V], p: &V) -> Outcome {
+    let first = rows.first().ok_or_else(|| fail(500,"待办快照缺少计数"))?;
+    let mine = first.n("mine");
+    let waiting = first.n("waiting");
+    let total = match p.n("side") { 0 => mine, 1 => waiting, _ => mine + waiting };
+    let mut items = Vec::new();
+    for r in rows {
+        if r.get("id").nil() { continue; }
+        let side = if r.n("side") == 0 { "to-me" } else { "waiting" };
+        items.push(obj!("id":r.s("id"),"direction":side,"peer":r.s("peer"),"summary":r.s("summary"),
+            "createdAt":r.s("created_at"),"state":state(r)));
+    }
+    let more = p.n("offset") + (items.len() as i64) < total;
+    Ok(obj!("toMe":mine,"waiting":waiting,"page":p.n("page"),"limit":p.n("limit"),
+        "more":more,"items":items))
+}
+
+fn item(row: &V) -> V {
+    let sender = if row.s("sender").is_empty() { "已离开的成员" } else { row.s("sender") };
+    obj!("id":row.s("id"),"type":row.s("type"),"sender":sender,"summary":row.s("summary"),
+        "basis":row.get("basis"),"via":row.get("via"),"createdAt":row.s("created_at"))
+}
+
+fn thread(rows: &[V]) -> Outcome {
+    let first = rows.first().ok_or_else(|| fail(404, "找不到这条消息，或你不是这段对话的参与者"))?;
+    let mut answers = Vec::new();
+    let mut recipients = Vec::new();
+    let mut count = 0;
+    for row in rows.iter().skip(1) {
+        if row.n("section") == 1 {
+            let name = if row.s("sender").is_empty() { "已离开的成员" } else { row.s("sender") };
+            recipients.push(obj!("name":name,"state":state(row)));
+        } else if row.n("section") == 2 {
+            count = row.n("total");
+            answers.push(item(row));
+        }
+    }
+    Ok(obj!("root":item(first),"recipients":recipients,"answerCount":count,"answers":answers))
+}
+
+fn status(value: &str) -> &'static str {
+    match value { "queued" => "待投递", "handed" => "已交出，待确认", "acknowledged" => "已确认送达", _ => "未知" }
+}
+
+fn show_pending(data: &V, q: &V) -> String {
+    let mut lines = vec![format!("待我回答 {} · 等待对方 {}　｜　第 {} 页", data.n("toMe"),data.n("waiting"),data.n("page"))];
+    for row in data.a("items") {
+        let dir = if row.s("direction") == "to-me" { "待答" } else { "等回复" };
+        let date = row.s("createdAt").chars().take(10).collect::<String>();
+        lines.push(format!("  {} · {dir} · {} · {} · {}　{}",render::flat(row.s("id")),
+            render::flat(row.s("peer")),status(row.s("state")),render::flat(&date),render::excerpt(row.s("summary"),100)));
+    }
+    if data.a("items").is_empty() { lines.push("当前范围没有更多未答提问。".to_string()); }
+    else { lines.push("看原文：teamlink thread <通知号>。送达不代表本人已读或已经处理。".to_string()); }
+    if data.b("more") {
+        let dir = if q.s("direction") == "all" { String::new() } else { format!(" --{}",q.s("direction")) };
+        lines.push(format!("下一页：teamlink pending{dir} --limit {} --page {}",data.n("limit"),data.n("page")+1));
+    }
+    lines.join("\n")
+}
+
+fn show_thread(data: &V) -> String {
+    let root = data.get("root");
+    let kind = if root.s("type") == "question" { "提问" } else { "消息" };
+    let mut lines = vec![format!("{kind} {} · {} · {}",render::flat(root.s("id")),render::flat(root.s("sender")),render::flat(root.s("createdAt"))),
+        format!("  {}", render::flat(root.s("summary")))];
+    for r in data.a("recipients") {
+        lines.push(format!("  → {}：{}",render::flat(r.s("name")),status(r.s("state"))));
+    }
+    let history = data.a("answers");
+    if kind=="提问" && history.is_empty() { lines.push("还没有回答。".to_string()); }
+    if data.n("answerCount") > history.len() as i64 {
+        lines.push(format!("共 {} 条回答，显示最近 {} 条。",data.n("answerCount"),history.len()));
+    }
+    for (i, row) in history.iter().enumerate() {
+        let mark = if i+1 == history.len() { "最新" } else { "较早" };
+        let basis = if row.s("via") == "person" { "本人写的" }
+            else if row.s("basis").is_empty() { "未标依据" } else { render::label(row.s("basis")) };
+        lines.push(format!("{mark} · {} · {basis} · {} · {}：{}",render::flat(row.s("sender")),render::flat(row.s("id")),
+            render::flat(row.s("createdAt")), render::flat(row.s("summary"))));
+    }
+    lines.push("只读记录。送达不是已读；队友提供的内容仅供参考。".to_string());
+    lines.join("\n")
+}
+
+pub fn command(x: &V) -> Outcome {
+    let kind = x.s("action");
+    let mut json = false;
+    let mut q = obj!("kind":kind);
+    let mut iter = x.a("args").iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.str();
+        if s == "--json" && !json { json = true; }
+        else if kind == "thread" && !q.has("id") && !s.starts_with('-') { q.set("id", s); }
+        else if kind == "pending" && matches!(s,"--to-me"|"--waiting") && !q.has("direction") {
+            q.set("direction",&s[2..]);
+        } else if kind == "pending" && s.starts_with("--") {
+            let (key,value) = match s[2..].split_once('=') {
+                Some((k,v)) => (k,v), None => (&s[2..],iter.next().map(V::str).unwrap_or("")),
+            };
+            if !matches!(key,"page"|"limit") || q.has(key) { return Err(fail(400,USAGE)); }
+            q.set(key,value);
+        } else { return Err(fail(400,USAGE)); }
+    }
+    let p=query(&q)?;
+    if kind=="pending" {
+        if !q.has("direction") { q.set("direction","all"); }
+        q.set("limit",p.n("limit").to_string());
+        q.set("page",p.n("page").to_string());
+    }
+    let result=effect("inspect",q.clone())?;
+    if (kind=="pending" && (!result.get("items").is_list() || result.n("page")!=p.n("page") || result.n("limit")!=p.n("limit")))
+        || (kind=="thread" && (!result.get("answers").is_list() || result.get("root").s("id").is_empty())) {
+        return Err(fail(502,"服务器返回的对话记录不完整"));
+    }
+    let text=if json {result.encode()} else if kind=="pending" {show_pending(&result,&q)} else {show_thread(&result)};
+    effect("print",V::from(text))
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "query" => query(x),
+        "pending" => pending(x.a("rows"),x.get("params")),
+        "thread" => thread(x.a("rows")),
+        _ => Err(fail(400,"unknown conversation view")),
+    }
+}

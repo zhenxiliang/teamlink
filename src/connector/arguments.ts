@@ -18,6 +18,8 @@ export const USAGE_OF: Record<string, string> = {
   link: 'teamlink link [--repo-id <仓库 ID>] [--server <服务器地址>]',
   install: 'teamlink install [codex|claude]',
   inbox: 'teamlink inbox [--all]',
+  pending: 'teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]',
+  thread: 'teamlink thread <通知号> [--json]',
 };
 
 /**

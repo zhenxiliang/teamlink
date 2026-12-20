@@ -22,6 +22,8 @@ interface Operations {
   send: [object, SendResponse];
   takeAnswers: [{ repoId: string; question: string }, TakeAnswersResponse];
   notice: [{ repoId: string; id: string }, NoticeItem];
+  pending: [{ repoId: string; page: string; limit: string; direction: string }, Record<string, unknown>];
+  thread: [{ repoId: string; id: string }, Record<string, unknown>];
   inbox: [{ repoId: string; all?: string }, InboxResponse];
 }
 
@@ -43,5 +45,7 @@ export const ENDPOINTS = {
   send: ['POST', '/api/v2/notices'],
   takeAnswers: ['POST', '/api/v2/answers/take'],
   notice: ['GET', '/api/v2/notice'],
+  pending: ['GET', '/api/v2/pending'],
+  thread: ['GET', '/api/v2/thread'],
   inbox: ['GET', '/api/v2/inbox'],
 } as const satisfies Record<Endpoint, readonly ['GET' | 'POST', string]>;
