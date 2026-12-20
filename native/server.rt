@@ -1,0 +1,84 @@
+//! Native server command. Validate arguments before opening a data directory.
+use crate::{args,assets,db,fail,local,platform::line,render,team,Fault,Outcome,V};
+
+pub fn number(opts:&V,key:&str,default:i64,min:i64,max:i64)->Result<i64,Fault>{
+    if !opts.has(key){return Ok(default);}
+    let n=opts.s(key).parse::<i64>().ok().filter(|v|*v>=min&&*v<=max);
+    n.ok_or_else(||fail(400,format!("--{key} 需要 {min} 到 {max} 之间的整数")))
+}
+fn run_command(cmd:&str,dir:&str,opts:&V)->Outcome{
+    match cmd {
+        "init"|"add-repo"=>team::add(opts.s("repo"),cmd=="init"),
+        "invite"=>team::invite(number(opts,"days",7,1,365)?,number(opts,"count",1,1,1000)?,opts.s("for")),
+        "members"=>team::members(),
+        "rename-member"=>team::rename(opts.s("name"),opts.s("to")),
+        "revoke-device"=>team::revoke(opts.s("device")),
+        "remove-member"=>team::remove(opts.s("name")),
+        "stats"=>crate::stats::run(number(opts,"days",30,1,365)?),
+        "backup"=>team::backup(dir,false),
+        "start"=>crate::api::start(dir,opts),
+        "check"=>{
+            let r=db::all("PRAGMA quick_check",vec![])?;
+            if r.list().len()!=1||r.at(0).s("quick_check")!="ok"{return Err(fail(500,"数据库完整性检查失败"));}
+            Ok(obj!("integrity":"ok","schema":3))
+        }
+        _=>Err(fail(400,assets::SERVER_HELP)),
+    }
+}
+
+fn display(cmd:&str,result:&V,json:bool)->Outcome{
+    if json{return line(&result.encode());}
+    match cmd{
+        "init"|"add-repo"=>{
+            line(&format!("仓库 ID：{}",result.s("repoId")))?;
+            if result.has("invite"){
+                line(&format!("邀请码：{}\n7 天内有效，只能使用一次。",result.s("invite")))?;
+            }
+            Ok(V::Null)
+        }
+        "invite"=>line(&result.list().iter().map(V::str).collect::<Vec<_>>().join("\n")),
+        "members"=>{
+            if result.list().is_empty(){return line("尚无成员。运行 teamlink server invite 生成邀请码。");}
+            for row in result.list(){
+                let device=if row.get("deviceId").nil(){"尚无设备"}else{row.s("deviceId")};
+                line(&format!("{} · {} · {}",render::flat(row.s("name")),device,render::flat(row.s("deviceName"))))?;
+            }
+            Ok(V::Null)
+        }
+        "stats"=>crate::stats::display(result),
+        "policy"=>line(&format!("允许的域名（含子域名）：{}",result.a("allowDomains").iter().map(V::str).collect::<Vec<_>>().join("、"))),
+        "backup"=>line(&format!("已备份并校验：{}",result.str())),
+        "check"=>line("SQLite 完整性检查通过 · 结构版本 3"),
+        _=>line(&result.encode()),
+    }
+}
+
+pub fn run(rest:&[String])->Outcome{
+    let cmd=rest.first().map(String::as_str).unwrap_or("");
+    if matches!(cmd,""|"--help"|"-h"|"help"){return line(assets::SERVER_HELP);}
+    let mut options=vec!["data"];
+    let mut many=Vec::new();
+    match cmd {
+        "init"|"add-repo"=>options.push("repo"),
+        "start"=>options.extend_from_slice(&["host","port","cert","key"]),
+        "invite"=>options.extend_from_slice(&["days","count","for"]),
+        "stats"=>options.push("days"),
+        "members"|"backup"|"check"=>{}
+        "rename-member"=>options.extend_from_slice(&["name","to"]),
+        "remove-member"=>options.push("name"),
+        "revoke-device"=>options.push("device"),
+        "policy"=>many.extend_from_slice(&["allow-domain","remove-domain"]),
+        _=>return Err(fail(400,assets::SERVER_HELP)),
+    }
+    let opts=args::parse("server",&rest[1..],&["json"],&options,&many,0)?;
+    if matches!(cmd,"init"|"add-repo")&&!opts.has("repo"){return Err(fail(400,"需要仓库地址：--repo <Git 地址>"));}
+    let path=if opts.has("data"){opts.s("data")}else{".teamlink-server"};
+    let dir=local::absolute(path)?;
+    if cmd=="policy"{return display(cmd,&team::domains(&dir,&opts)?,opts.b("json"));}
+    let read_only=matches!(cmd,"check"|"members"|"stats"|"backup");
+    db::open(&dir,read_only)?;
+    let result=run_command(cmd,&dir,&opts);
+    db::close()?;
+    if cmd=="start"{return result;}
+    display(cmd,&result?,opts.b("json"))
+}

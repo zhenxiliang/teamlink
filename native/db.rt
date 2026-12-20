@@ -1,0 +1,126 @@
+//! SQLite effects on the process's single, serial database connection.
+//! All dynamic values go through parameter binding, never SQL interpolation.
+use crate::{assets,fail,local::{self,Text},platform::{call,mono,now},value,Fault,Outcome,V};
+
+macro_rules! bind {
+    ($($v:expr),* $(,)?) => { vec![$(crate::V::from($v)),*] }
+}
+
+pub const DAY:i64=86_400_000;
+pub const ONLINE:i64=1_800_000;
+
+pub fn all(sql:&str,args:Vec<V>)->Outcome {
+    let mut result=call("dbRun",obj!("sql":sql,"args":args))?;
+    if let V::Map(ref mut m)=result{
+        if let Some(i)=m.iter().position(|(k,_)|k=="rows"){return Ok(m.remove(i).1);}
+    }
+    Err(fail(500,"本地数据库没有返回结果集"))
+}
+pub fn one(sql:&str,args:Vec<V>)->Outcome {
+    let rows=all(sql,args)?;
+    Ok(rows.at(0).clone())
+}
+pub fn count(sql:&str,args:Vec<V>)->Result<i64,Fault> {Ok(one(sql,args)?.n("c"))}
+pub fn change(sql:&str,args:Vec<V>)->Result<i64,Fault> {
+    Ok(call("dbRun",obj!("sql":sql,"args":args))?.n("changes"))
+}
+pub fn exec(sql:&str)->Outcome {call("dbExec",obj!("sql":sql))}
+pub fn transaction<F:FnOnce()->Outcome>(work:F)->Outcome {
+    exec("BEGIN IMMEDIATE")?;
+    let result=work().and_then(|r|{exec("COMMIT")?;Ok(r)});
+    if result.is_err(){exec("ROLLBACK")?;}
+    result
+}
+
+fn version()->Result<i64,Fault> {
+    Ok(one("PRAGMA user_version",vec![])?.n("user_version"))
+}
+fn has(table:&str,column:&str)->Result<bool,Fault>{
+    Ok(count("SELECT COUNT(*) AS c FROM pragma_table_info(?) WHERE name=?",bind![table,column])?>0)
+}
+fn check_version()->Result<i64,Fault>{
+    let v=version()?;
+    let populated=count("SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",vec![])?;
+    if v==0&&populated==0{return Ok(0);}
+    if matches!(v,2|3)&&has("notices","client_id")?&&has("members","id")?&&has("recipients","member_id")?{
+        return Ok(v);
+    }
+    Err(fail(409,format!("数据库版本 {v} 或结构不兼容，未迁移。请先用兼容版处理旧库，或检查数据目录。")))
+}
+
+fn schema()->Outcome {
+    let v=check_version()?;
+    if v==2{
+        if !has("recipients","acked_at")?{exec("ALTER TABLE recipients ADD COLUMN acked_at TEXT")?;}
+        if !has("recipients","attempts")?{exec("ALTER TABLE recipients ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")?;}
+        if !has("notices","via")?{exec("ALTER TABLE notices ADD COLUMN via TEXT")?;}
+    }
+    exec(assets::SCHEMA)?;
+    if !has("invites","expires_at")?{exec("ALTER TABLE invites ADD COLUMN expires_at TEXT")?;}
+    if !has("invites","member_id")?{exec("ALTER TABLE invites ADD COLUMN member_id TEXT")?;}
+    if !has("notices","basis")?{exec("ALTER TABLE notices ADD COLUMN basis TEXT")?;}
+    change("UPDATE invites SET expires_at=? WHERE expires_at IS NULL AND used_by IS NULL",bind![local::iso(now()+7*DAY)?])?;
+    exec("UPDATE recipients SET acked_at=delivered_at, attempts=1 WHERE delivered_at IS NOT NULL AND acked_at IS NULL AND attempts=0")?;
+    if v!=3{exec("PRAGMA user_version=3")?;}
+    Ok(V::Null)
+}
+
+pub fn open(dir:&str,read_only:bool)->Outcome {
+    let file=format!("{dir}/teamlink.db");
+    if !read_only{call("mkdir",obj!("path":dir))?;}
+    call("dbOpen",obj!("path":&file,"readOnly":read_only))?;
+    let v=check_version()?;
+    if read_only{
+        if v!=3{return Err(fail(409,"请对副本执行 teamlink server init 以升级数据库"));}
+        return Ok(V::Null);
+    }
+    if v==2 || (v==3&&(!has("notices","basis")?||!has("invites","member_id")?||!has("invites","expires_at")?)){
+        let backup=format!("{dir}/backups/before-v{v}-{}.db",local::uuid()?);
+        if !snapshot(&backup)?.yes(){return Err(fail(500,"迁移前备份未创建"));}
+        eprintln!("已保存迁移前备份：{backup}");
+    }
+    let stop=mono()+5000;
+    loop {
+        match one("PRAGMA journal_mode=WAL",vec![]){
+            Ok(r) if r.s("journal_mode")=="wal"=>break,
+            Err(e) if e.status==503&&mono()<stop=>{local::sleep(25)?;}
+            Err(e)=>return Err(e),
+            _=>return Err(fail(500,"无法启用 SQLite WAL")),
+        }
+    }
+    transaction(schema)
+}
+pub fn close()->Outcome {call("dbClose",V::Null)}
+pub fn snapshot(path:&str)->Outcome {call("dbSnapshot",obj!("dest":path))}
+pub fn id(prefix:&str)->Text {
+    let s=local::uuid()?.replace('-',"");
+    Ok(format!("{prefix}_{}",&s[..10]))
+}
+pub fn decode_list(v:&V)->V {
+    value::external(v.str()).filter(V::is_list).unwrap_or(V::List(Vec::new()))
+}
+pub fn member(id:&str)->Outcome {one("SELECT id,name FROM members WHERE id=?",bind![id])}
+pub fn members()->Outcome {all("SELECT id,name FROM members ORDER BY name",vec![])}
+pub fn repos()->Outcome {all("SELECT id,url FROM repos ORDER BY created_at,rowid",vec![])}
+pub fn require_repo(repo:&str)->Outcome{
+    if repo.is_empty(){return Err(fail(400,"缺少 repoId"));}
+    let row=one("SELECT id FROM repos WHERE id=?",bind![repo])?;
+    if row.nil(){return Err(fail(404,"这个仓库没有登记，请检查 .teamlink.json 或联系管理员。"));}
+    Ok(row)
+}
+pub fn notice(id:&str)->Outcome {one("SELECT * FROM notices WHERE id=?",bind![id])}
+pub fn recipient(id:&str,member:&str)->Result<bool,Fault>{
+    Ok(!one("SELECT 1 FROM recipients WHERE notice_id=? AND member_id=?",bind![id,member])?.nil())
+}
+pub fn add_notice(row:&V,recipients:&[V])->Outcome{
+    let to=V::List(recipients.iter().map(|m|m.get("name").clone()).collect());
+    let claims=row.a("claims").to_vec();
+    change("INSERT INTO notices (id,repo_id,sender_member_id,sender_session_id,type,summary,claims,to_names,reply_to,client_id,created_at,via,basis) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        bind![row.s("id"),row.s("repo_id"),row.s("sender_member_id"),row.get("sender_session_id"),
+        row.s("type"),row.s("summary"),V::List(claims).encode(),to.encode(),row.get("reply_to"),
+        row.get("client_id"),local::timestamp()?,row.get("via"),row.get("basis")])?;
+    for member in recipients{
+        change("INSERT INTO recipients (notice_id,member_id) VALUES (?,?)",bind![row.s("id"),member.s("id")])?;
+    }
+    Ok(row.get("id").clone())
+}

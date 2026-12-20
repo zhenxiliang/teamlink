@@ -1,0 +1,201 @@
+//! Repository, enrollment and membership changes. A single-use invite is
+//! consumed in the transaction that creates the device, never before it.
+use crate::{assets,check,db::{self,all,change,one,transaction,DAY},fail,local::{self,Text},
+    platform::{call,now},service,value,Outcome,V};
+
+fn named(name:&str)->Outcome {
+    let member=one("SELECT id,name FROM members WHERE name=?",bind![name.trim()])?;
+    if member.nil(){return Err(fail(404,"找不到该成员，运行 teamlink server members 查看。"));}
+    Ok(member)
+}
+fn issue(days:i64,member:&V)->Text {
+    let code=local::uuid()?.replace('-',"");
+    change("INSERT INTO invites (code,created_at,expires_at,member_id) VALUES (?,?,?,?)",
+        bind![&code,local::timestamp()?,local::iso(now()+days*DAY)?,member.get("id")])?;
+    Ok(code)
+}
+
+pub fn add(url:&str,invite:bool)->Outcome {
+    let url=url.trim();
+    if url.is_empty()||url.chars().any(|c|c.is_control()){return Err(fail(400,"需要有效的仓库地址：--repo <Git 地址>"));}
+    transaction(||{
+        let old=one("SELECT id FROM repos WHERE url=?",bind![url])?;
+        let id=if old.nil(){
+            let id=db::id("r")?;
+            change("INSERT INTO repos (id,url,created_at) VALUES (?,?,?)",bind![&id,url,local::timestamp()?])?;
+            id
+        }else{old.s("id").to_string()};
+        let mut out=obj!("repoId":id,"created":old.nil());
+        if invite{out.set("invite",issue(7,&V::Null)?);}
+        Ok(out)
+    })
+}
+
+pub fn invite(days:i64,count:i64,owner:&str)->Outcome {
+    transaction(||{
+        let member=if owner.is_empty(){V::Null}else{named(owner)?};
+        let mut codes=Vec::new();
+        for _ in 0..count{codes.push(V::from(issue(days,&member)?));}
+        Ok(V::List(codes))
+    })
+}
+
+pub fn join(data:&V)->Outcome {
+    for key in ["invite","name","publicKey"]{
+        if data.s(key).is_empty(){return Err(fail(400,format!("缺少 {key}")));}
+    }
+    let name=data.s("name");
+    check::name(name)?;
+    let key=data.s("publicKey");
+    if key.len()>4096||!call("publicKey",obj!("key":key))?.yes(){
+        return Err(fail(400,"publicKey 必须是 PEM 格式的 ed25519 公钥"));
+    }
+    let device_name=data.s("deviceName");
+    if device_name.len()>512||device_name.chars().any(|c|c.is_control()){return Err(fail(400,"设备名无效"));}
+    let code=data.s("invite");
+    transaction(||{
+        let ticket=one("SELECT * FROM invites WHERE code=?",bind![code])?;
+        let bound=!ticket.s("member_id").is_empty();
+        let owner=if bound{db::member(ticket.s("member_id"))?}else{V::Null};
+        let taken=!one("SELECT id FROM members WHERE name=?",bind![name])?.nil();
+        let at=local::timestamp()?;
+        let usable=!ticket.nil()&&ticket.get("used_by").nil()&&(ticket.get("expires_at").nil()||ticket.s("expires_at")>at.as_str());
+        let info=obj!("name":name,"owner":owner.get("name"),"bound":bound,"usable":usable,"taken":taken);
+        service::run(&obj!("action":"join","data":info))?;
+        let id=if bound {owner.s("id").to_string()} else {
+            let id=db::id("m")?;
+            change("INSERT INTO members (id,name,created_at) VALUES (?,?,?)",bind![&id,name,&at])?;
+            id
+        };
+        let used=change("UPDATE invites SET used_by=? WHERE code=? AND used_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
+            bind![&id,code,local::timestamp()?])?;
+        if used!=1{return Err(fail(403,"邀请码无效、已用过或已过期"));}
+        let dev=db::id("d")?;
+        let label=if device_name.is_empty(){V::Null}else{V::from(device_name)};
+        change("INSERT INTO devices (id,member_id,public_key,name,created_at) VALUES (?,?,?,?,?)",bind![&dev,&id,key,label,at])?;
+        Ok(obj!("memberId":id,"deviceId":dev,"repos":db::repos()?))
+    })
+}
+
+pub fn members()->Outcome {
+    all("SELECT m.name,m.id AS memberId,d.id AS deviceId,d.name AS deviceName,d.created_at AS createdAt
+        FROM members m LEFT JOIN devices d ON d.member_id=m.id ORDER BY m.name,d.created_at,d.rowid",vec![])
+}
+
+pub fn rename(name:&str,new:&str)->Outcome{
+    check::name(new)?;
+    transaction(||{
+        let old=named(name)?;
+        if old.s("name")!=new{
+            if !one("SELECT id FROM members WHERE name=?",bind![new])?.nil(){return Err(fail(409,"成员名已被占用"));}
+            change("UPDATE members SET name=? WHERE id=?",bind![new,old.s("id")])?;
+        }
+        Ok(obj!("name":new,"memberId":old.get("id")))
+    })
+}
+
+pub fn revoke(id:&str)->Outcome{
+    transaction(||{
+        let device=one("SELECT member_id FROM devices WHERE id=?",bind![id])?;
+        if device.nil(){return Err(fail(404,"找不到这台设备。"));}
+        change("DELETE FROM devices WHERE id=?",bind![id])?;
+        change("UPDATE sessions SET ended_at=? WHERE member_id=? AND ended_at IS NULL",bind![local::timestamp()?,device.s("member_id")])?;
+        Ok(obj!("revoked":id,"memberId":device.get("member_id")))
+    })
+}
+
+fn tell(key:&str,expired:bool,reason:&str)->Result<usize,crate::Fault>{
+    let condition=if expired{"n.created_at < ?"}else{"r.member_id = ?"};
+    let rows=all(&assets::SQL_MISSED.replace("@scope",condition),bind![key])?;
+    let mut i=0;
+    let mut sent=0;
+    while i<rows.list().len(){
+        let first=rows.at(i);
+        let member=first.s("sender_member_id");
+        let repo=first.s("repo_id");
+        let mut preview=Vec::new();
+        while i<rows.list().len()&&rows.at(i).s("sender_member_id")==member&&rows.at(i).s("repo_id")==repo{
+            let mut row=rows.at(i).clone();
+            row.set("names",db::decode_list(rows.at(i).get("names")));
+            preview.push(row);
+            i+=1;
+        }
+        let data=obj!("why":reason,"total":first.n("total"),"rows":preview);
+        let text=service::run(&obj!("action":"missed","data":data))?;
+        let row=obj!("id":db::id("n")?,"repo_id":repo,"sender_member_id":"teamlink","summary":text,"type":"message");
+        db::add_notice(&row,&[obj!("id":member,"name":first.get("sender_name"))])?;
+        sent+=1;
+    }
+    Ok(sent)
+}
+
+pub fn remove(name:&str)->Outcome{
+    transaction(||{
+        let row=named(name)?;
+        let id=row.s("id");
+        let told=tell(id,false,&format!("{} 已经被移出团队",row.s("name")))?;
+        change("DELETE FROM recipients WHERE member_id=?",bind![id])?;
+        change("DELETE FROM recipients WHERE acked_at IS NULL AND notice_id IN (SELECT id FROM notices WHERE sender_member_id=?)",bind![id])?;
+        let devices=change("DELETE FROM devices WHERE member_id=?",bind![id])?;
+        change("DELETE FROM sessions WHERE member_id=?",bind![id])?;
+        change("DELETE FROM invites WHERE member_id=? AND used_by IS NULL",bind![id])?;
+        change("DELETE FROM members WHERE id=?",bind![id])?;
+        Ok(obj!("removed":row.get("name"),"devices":devices,"told":told))
+    })
+}
+
+pub fn prune()->Outcome{
+    let cutoff=local::iso(now()-30*DAY)?;
+    transaction(||{
+        let sessions=change("DELETE FROM sessions WHERE last_seen_at<?",bind![&cutoff])?;
+        let told=tell(&cutoff,true,"超过 30 天")?;
+        change("DELETE FROM recipients WHERE notice_id IN (SELECT id FROM notices WHERE created_at<?)",bind![&cutoff])?;
+        let notices=change("DELETE FROM notices WHERE created_at<?",bind![&cutoff])?;
+        change("DELETE FROM invites WHERE used_by IS NULL AND expires_at<?",bind![local::timestamp()?])?;
+        Ok(obj!("sessions":sessions,"notices":notices,"told":told))
+    })
+}
+
+pub fn backup(dir:&str,daily:bool)->Outcome{
+    let base=format!("{dir}/backups");
+    local::locked(&format!("{base}/.daily.lock"),0,||{
+        let date=local::timestamp()?.chars().take(10).collect::<String>();
+        let name=if daily{format!("teamlink-{date}.db")}else{format!("manual-{date}-{}.db",local::uuid()?)};
+        let file=format!("{base}/{name}");
+        if daily&&local::list(&base)?.list().iter().any(|v|v.str()==name){return Ok(V::Null);}
+        if !db::snapshot(&file)?.yes(){return Ok(V::Null);}
+        if daily{
+            let mut keep=Vec::new();
+            for item in local::list(&base)?.list(){
+                if check::matches(item.str(),r"\Ateamlink-\d{4}-\d\d-\d\d\.db\z")?{keep.push(item.str().to_string());}
+            }
+            if keep.len()>7{
+                for old in &keep[..keep.len()-7]{local::remove(&format!("{base}/{old}"))?;}
+            }
+        }
+        Ok(V::from(file))
+    })
+}
+
+pub fn policy(dir:&str)->Outcome{
+    let mut config=local::json(&format!("{dir}/policy.json"))?;
+    if !config.get("allowDomains").is_list(){config=value::external(assets::DEFAULTS).ok_or_else(||fail(500,"缺少内置域名配置"))?;}
+    Ok(V::List(config.a("allowDomains").iter().map(|v|v.str().trim().to_lowercase()).filter(|s|!s.is_empty()).map(V::from).collect()))
+}
+pub fn domains(dir:&str,opts:&V)->Outcome{
+    let file=format!("{dir}/policy.json");
+    local::locked(&format!("{file}.lock"),500,||{
+        let mut allow=policy(dir)?.list().to_vec();
+        for key in ["allow-domain","remove-domain"]{
+            for item in opts.a(key){
+                let host=item.str().trim().to_lowercase();
+                if !check::matches(&host,r"\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\z")?||host.contains(".."){return Err(fail(400,"这里只接受域名，不带协议或路径"));}
+                if key=="remove-domain"{allow.retain(|v|v.str()!=host);}
+                else if !allow.iter().any(|v|v.str()==host){allow.push(V::from(host));}
+            }
+        }
+        let result=obj!("allowDomains":allow);
+        if opts.has("allow-domain")||opts.has("remove-domain"){local::pretty(&file,&result)?;}
+        Ok(result)
+    })
+}

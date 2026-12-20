@@ -40,7 +40,7 @@ func signing(_ op: String, _ d: Map) throws -> Any {
         guard let data = key(d.s("key"),"PUBLIC KEY",spki),
               let k = try? Curve25519.Signing.PublicKey(rawRepresentation: data) else { return false }
         if op == "publicKey" { return true }
-        guard let signature = Data(base64Encoded: d.s("signature")) else { return false }
+        guard let signature = Data(base64Encoded: d.s("signature")), signature.base64EncodedString() == d.s("signature") else { return false }
         return k.isValidSignature(signature, for: bytes)
     default: throw Failure("未知系统签名操作")
     }

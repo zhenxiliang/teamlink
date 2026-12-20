@@ -3,6 +3,7 @@
 // 最后一样是团队事实有没有起作用的直接证据：记下来以后，同样的问题应该越来越少。
 // 只统计消息的元数据；唯一用到正文的是“可能重复的提问”（列出问题的摘录，方便管理员决定该记哪条）。
 
+import { sql } from './statements.ts';
 import { excerpt } from '../shared/render.ts';
 import { core } from '../runtime/bridge.ts';
 import { vocabulary } from '../shared/similar.ts';
@@ -72,32 +73,26 @@ export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats 
 
   const questions = store
     .all<{ id: string; summary: string; created_at: string; sender_member_id: string; asker: string | null; to_names: string; first: string | null }>(
-      `SELECT n.id, n.summary, n.created_at, n.sender_member_id, m.name AS asker, n.to_names,
-              (SELECT MIN(a.created_at) FROM notices a WHERE a.type = 'answer' AND a.reply_to = n.id AND a.repo_id = n.repo_id) AS first
-       FROM notices n
-       LEFT JOIN members m ON m.id = n.sender_member_id
-       WHERE n.repo_id = ? AND n.type = 'question' AND n.created_at >= ? ORDER BY n.created_at, n.rowid`,
+      sql.questions,
       repo.id,
       since,
     )
     .map((q) => ({ ...q, asker: name(q.sender_member_id, q.asker) }));
   const basis = store.all<{ via: string | null; basis: string | null; c: number }>(
-    "SELECT via, basis, COUNT(*) AS c FROM notices WHERE repo_id = ? AND type = 'answer' AND created_at >= ? GROUP BY via, basis",
+    sql.basis,
     repo.id, since,
   );
   const messages =
-    store.get<{ c: number }>("SELECT COUNT(*) AS c FROM notices WHERE repo_id = ? AND type = 'message' AND created_at >= ? AND sender_member_id != ?", repo.id, since, SYSTEM_SENDER)?.c ?? 0;
+    store.get<{ c: number }>(sql.messages, repo.id, since, SYSTEM_SENDER)?.c ?? 0;
   const deliveries = store.all<{ created_at: string; acked_at: string | null; attempts: number }>(
-    `SELECT n.created_at, r.acked_at, r.attempts FROM recipients r JOIN notices n ON n.id = r.notice_id
-     WHERE n.repo_id = ? AND n.created_at >= ? AND n.sender_member_id != ?`,
+    sql.deliveries,
     repo.id,
     since,
     SYSTEM_SENDER,
   );
   const askedMost = store
     .all<{ name: string; count: number }>(
-      `SELECT m.name AS name, COUNT(*) AS count FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
-     WHERE n.repo_id = ? AND n.type = 'question' AND n.created_at >= ? GROUP BY r.member_id ORDER BY count DESC, m.name LIMIT ?`,
+      sql.most,
       repo.id,
       since,
       LIST_MAX,

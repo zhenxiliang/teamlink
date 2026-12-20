@@ -1,5 +1,6 @@
 // SQLite 连接、事务、预编译语句和业务表读写。建表与升级见 schema.ts，收件箱读模型见 mailbox.ts。
 
+import { sql } from './statements.ts';
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { Basis, Claim, NoticeType, NoticeVia, Tool } from '../shared/protocol.ts';
@@ -293,9 +294,7 @@ export class Store {
   startSession(id: string, memberId: string, repoId: string, tool: Tool): void {
     const now = this.now();
     this.run(
-      `INSERT INTO sessions (id, member_id, repo_id, tool, started_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET repo_id = excluded.repo_id, tool = excluded.tool, started_at = excluded.started_at,
-         last_seen_at = excluded.last_seen_at, ended_at = NULL`,
+      sql.startSession,
       id,
       memberId,
       repoId,
@@ -314,7 +313,7 @@ export class Store {
   /** 某个仓库里 sinceIso 之后有过活动的会话，带成员名，最近活动的在前。 */
   recentSessions(repoId: string, sinceIso: string): (SessionRow & { name: string })[] {
     return this.all<SessionRow & { name: string }>(
-      'SELECT s.*, m.name AS name FROM sessions s JOIN members m ON m.id = s.member_id WHERE s.repo_id = ? AND s.last_seen_at >= ? ORDER BY s.last_seen_at DESC',
+      sql.recent,
       repoId,
       sinceIso,
     );
@@ -368,7 +367,7 @@ export class Store {
   handOut(noticeId: string, memberId: string, sessionId: string, confirmed: boolean): void {
     const now = this.now();
     this.run(
-      'UPDATE recipients SET delivered_at = ?, delivered_session = ?, attempts = attempts + 1, acked_at = ? WHERE notice_id = ? AND member_id = ? AND acked_at IS NULL',
+      sql.deliver,
       now,
       sessionId,
       confirmed ? now : null,
@@ -379,7 +378,7 @@ export class Store {
 
   /** 连接器确认这条已经输出给 AI 了。只认交出去过的；返回这次确认了几条（0 或 1）。 */
   ack(noticeId: string, memberId: string): number {
-    return this.run('UPDATE recipients SET acked_at = ? WHERE notice_id = ? AND member_id = ? AND delivered_at IS NOT NULL AND acked_at IS NULL', this.now(), noticeId, memberId);
+    return this.run(sql.ack, this.now(), noticeId, memberId);
   }
 
   /**
@@ -392,24 +391,7 @@ export class Store {
     // three. Join the bodies only after the limits so fan-out cannot copy
     // thousands of identical strings into JavaScript.
     return this.all<UndeliveredRow>(
-      `WITH pending AS (
-         SELECT n.rowid AS ord, n.repo_id, n.sender_member_id, n.created_at, m.name,
-                row_number() OVER (PARTITION BY n.rowid ORDER BY r.rowid) AS slot
-         FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
-         WHERE r.acked_at IS NULL AND ${where}
-       ), grouped AS (
-         SELECT ord, repo_id, sender_member_id, created_at, count(*) AS recipients,
-                json_group_array(name ORDER BY slot) FILTER (WHERE slot <= 3) AS names
-         FROM pending GROUP BY ord
-       ), preview AS (
-         SELECT *, count(*) OVER owner AS total,
-                   row_number() OVER (owner ORDER BY created_at, ord) AS position
-         FROM grouped WINDOW owner AS (PARTITION BY sender_member_id, repo_id)
-       )
-       SELECT p.repo_id, p.sender_member_id, m.name AS sender_name, p.total, p.names, p.recipients,
-              substr(p.created_at, 1, 10) AS date, n.type, n.summary
-       FROM preview p JOIN notices n ON n.rowid = p.ord JOIN members m ON m.id = p.sender_member_id
-       WHERE p.position <= 5 ORDER BY p.sender_member_id, p.repo_id, p.position`, key,
+      sql.missed.replace('@scope', where), key,
     );
   }
 

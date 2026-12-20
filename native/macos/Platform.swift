@@ -30,6 +30,8 @@ private func invoke(_ op: String, _ d: Map) throws -> Any {
         return ["sqlite": String(cString: sqlite3_libversion()), "signature": valid] as Map
     case "keys", "sha", "sign", "verify", "publicKey": return try signing(op, d)
     case "normalize", "test", "patterns", "matches", "url": return try unicodeCall(op,d)
+    case "dbOpen", "dbRun", "dbExec", "dbSnapshot", "dbClose": return try database(op,d)
+    case "listen", "next", "reply", "drain": return try listener(op,d)
     case "request": return try httpRequest(d)
     default: return try files(op, d)
     }

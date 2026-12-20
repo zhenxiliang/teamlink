@@ -8,6 +8,14 @@ use value::V;
 mod assets;
 mod platform;
 mod local;
+#[macro_use]
+mod db;
+mod team;
+mod pickup;
+mod dispatch;
+mod server;
+mod stats;
+mod api;
 mod args;
 mod http;
 mod check;
@@ -46,6 +54,7 @@ fn run(args: &[String]) -> Outcome {
         }
         cmd @ ("join"|"link"|"setup")=> setup::run(cmd,&args[1..]),
         cmd @ ("notify"|"ask"|"reply"|"pending"|"thread"|"inbox"|"sync"|"facts"|"fact"|"status")=>client::run(cmd,&args[1..]),
+        "server"=>server::run(&args[1..]),
         "install"=>install::run(&args[1..]),
         "hook"=>events::run(&args[1..]),
         "--version" | "version" => platform::line(VERSION),

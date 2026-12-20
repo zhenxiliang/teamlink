@@ -1,0 +1,81 @@
+//! Send and inspect. Identity comes from authentication; never from a
+//! signed payload field. Deduplication and quota checks share the write lock.
+use crate::{assets,check,conversation,db::{self,all,count,one,transaction},
+    local, message,platform::now,review,service,team,Outcome,V};
+
+pub fn presence(repo:&str,id:&str)->Outcome {
+    let rows=all(assets::SQL_PRESENCE,bind![local::iso(now()-db::ONLINE)?,repo,id])?;
+    let mut items=Vec::new();
+    for row in rows.list(){
+        items.push(obj!("name":row.s("name"),"online":row.n("online")==1,"lastSeenAt":row.get("lastSeenAt")));
+    }
+    Ok(V::List(items))
+}
+
+fn accepted(member:&str,route:&V,packet:&V,rejection:&V)->Outcome{
+    let repo=route.s("repoId");
+    let session=route.s("sessionKey");
+    let client_id=route.s("clientId");
+    let reply=route.s("replyTo");
+    if !client_id.is_empty(){
+        let existing=one("SELECT id,repo_id FROM notices WHERE sender_member_id=? AND client_id=?",bind![member,client_id])?;
+        if !existing.nil(){
+            let plan=message::run(&obj!("action":"plan","existing":existing,"repoId":repo))?;
+            return Ok(plan.get("existing").clone());
+        }
+    }
+    let since=local::iso(now()-600000)?;
+    let (members,question,asker,is_recipient)=if reply.is_empty(){
+        (db::members()?,V::Null,V::Null,false)
+    }else{
+        let q=db::notice(reply)?;
+        let asker=db::member(q.s("sender_member_id"))?;
+        (V::Null,q,asker,db::recipient(reply,member)?)
+    };
+    let owner=if session.is_empty(){V::Null}else{
+        one("SELECT member_id FROM sessions WHERE id=?",bind![session])?.get("member_id").clone()
+    };
+    let linked=!session.is_empty()&&(owner.nil()||owner.str()==member);
+    let used=if linked{
+        count("SELECT COUNT(*) AS c FROM notices WHERE sender_session_id=? AND created_at>=?",bind![session,&since])?
+    }else{
+        count("SELECT COUNT(*) AS c FROM notices WHERE sender_member_id=? AND sender_session_id IS NULL AND created_at>=?",bind![member,&since])?
+    };
+    let total=count("SELECT COUNT(*) AS c FROM notices WHERE sender_member_id=? AND created_at>=?",bind![member,&since])?;
+    let plan=message::run(&obj!("action":"plan","repoId":repo,"to":route.get("to"),"replyTo":route.get("replyTo"),
+        "session":route.get("sessionKey"),"owner":owner,"sender":db::member(member)?,"members":members,
+        "question":question,"asker":asker,"recipient":is_recipient,"rejection":rejection,
+        "window":600000,"limit":30,"memberLimit":120,"bySession":used,"withoutSession":used,"byMember":total))?;
+    let row=obj!("id":db::id("n")?,"repo_id":repo,"sender_member_id":member,"sender_session_id":plan.get("session"),
+        "type":packet.get("type"),"summary":packet.get("summary"),"claims":packet.get("claims"),
+        "reply_to":route.get("replyTo"),"client_id":route.get("clientId"),"via":packet.get("via"),"basis":packet.get("basis"));
+    db::add_notice(&row,plan.a("to"))
+}
+
+pub fn send(dir:&str,member:&str,data:&V)->Outcome{
+    let route=service::run(&obj!("action":"send","data":data))?;
+    let repo=route.s("repoId");
+    db::require_repo(repo)?;
+    let packet=message::run(&obj!("action":"prepare","claims":data.get("claims"),"summary":data.get("summary"),
+        "checks":check::claims(data.get("claims"))?,"type":data.get("type"),"via":data.get("via"),"basis":data.get("basis"),
+        "clientId":route.get("clientId"),"replyTo":route.get("replyTo")))?;
+    let rejection=review::rejection(&packet,&team::policy(dir)?)?;
+    let id=transaction(||accepted(member,&route,&packet,&rejection))?;
+    let to=presence(repo,id.str())?;
+    let names=to.list().iter().map(|p|p.get("name").clone()).collect::<Vec<_>>();
+    Ok(obj!("id":id,"recipients":names,"presence":to))
+}
+
+pub fn inspect(kind:&str,member:&str,query:&V)->Outcome {
+    let repo=query.s("repoId");
+    db::require_repo(repo)?;
+    let mut data=query.clone();
+    data.set("kind",kind);
+    let params=conversation::query(&data)?;
+    let rows=if kind=="thread"{
+        all(assets::THREAD,bind![repo,member,params.s("id")])?
+    }else{
+        all(assets::PENDING,bind![repo,member,params.n("side"),params.n("side"),params.n("limit"),params.n("offset")])?
+    };
+    conversation::run(&obj!("action":kind,"params":params,"rows":rows))
+}

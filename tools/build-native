@@ -66,6 +66,12 @@ def inputs(stage):
             if not rows: raise SystemExit('Missing CLI usage')
             usage = ','.join('("'+k+'",r#"'+u+'"#)' for k,u in rows.items())
             embeds.append('pub const USAGE: &[(&str,&str)] = &['+usage+'];')
+        elif file.name == 'mailbox.sql':
+            for block in re.split(r'^-- query: ',file.read_text(),flags=re.M):
+                if not block.strip(): continue
+                key,body=block.split('\n',1)
+                if '"####' in body or not re.fullmatch(r'[a-zA-Z]+',key): raise SystemExit('Invalid SQL key')
+                embeds.append(f'pub const SQL_{key.upper()}: &str = r####"{body.strip()}"####;')
         elif file.suffix in ('.sql','.md','.json','.txt'):
             name = file.stem.upper().replace('-','_')
             text = file.read_text()

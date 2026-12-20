@@ -1,0 +1,205 @@
+//! One SQLite snapshot per delivery. A queue projection may request indexes,
+//! but only for the authenticated mailbox, never arbitrary IDs or SQL.
+use std::collections::HashMap;
+use crate::{assets,db::{self,all,one,change,transaction,DAY,ONLINE},delivery,dispatch,fail,
+    local,platform::now,service,Outcome,Port,V};
+
+fn options(time:i64,hints:bool,limited:bool)->Outcome {
+    let nonce=local::uuid()?;
+    Ok(obj!("now":time,"hints":hints,"budget":if limited{8000}else{-1},"nonce":&nonce[..8]))
+}
+fn messages(sql:&str,params:Vec<V>)->Outcome{
+    let mut records=all(sql,params)?;
+    if let V::List(ref mut rows)=records{
+        for row in rows{
+            let claims=db::decode_list(row.get("claims"));
+            row.set("claims",claims);
+        }
+    }
+    Ok(records)
+}
+fn acknowledge(member:&str,p:&V)->Outcome{
+    let ids=p.a("acks");
+    if !ids.is_empty(){
+        let stamp=local::timestamp()?;
+        for id in ids.iter().take(200){change(assets::SQL_ACK,bind![&stamp,id,member])?;}
+    }
+    Ok(V::Null)
+}
+fn mark(ids:&[V],member:&str,key:&str,confirmed:bool)->Outcome{
+    if ids.is_empty(){return Ok(V::Null);}
+    let at=local::timestamp()?;
+    let ack=if confirmed{V::from(&at)}else{V::Null};
+    for id in ids{
+        if change(assets::SQL_DELIVER,bind![&at,key,&ack,id,member])?!=1{
+            return Err(fail(500,"交付清单与收件记录不一致"));
+        }
+    }
+    Ok(V::Null)
+}
+
+pub fn confirm(name:&str,member:&str,body:&V)->Outcome{
+    let route=service::run(&obj!("action":name,"data":body))?;
+    transaction(||{
+        acknowledge(member,&route)?;
+        if name=="end"{
+            let key=format!("{}:{}",route.s("tool"),route.s("sessionId"));
+            let old=one("SELECT member_id FROM sessions WHERE id=?",bind![&key])?;
+            if !old.nil()&&old.s("member_id")!=member{return Err(fail(403,"不能结束别人的会话"));}
+            change("UPDATE sessions SET ended_at=? WHERE id=? AND member_id=?",bind![local::timestamp()?,key,member])?;
+        }
+        Ok(obj!("ok":true))
+    })
+}
+
+struct Mailbox<'a> {
+    member:&'a str,
+    repo:&'a str,
+    key:&'a str,
+    request:&'a V,
+    time:i64,
+    ids:Vec<V>,
+    fetched:Vec<V>,
+    simple:bool,
+    opened:bool,
+}
+
+impl<'a> Mailbox<'a>{
+    fn new(member:&'a str,repo:&'a str,key:&'a str,request:&'a V)->Self{
+        Self{member,repo,key,request,time:now(),ids:Vec::new(),fetched:Vec::new(),simple:false,opened:false}
+    }
+    fn open(&mut self,x:&V)->Outcome{
+        self.opened=true;
+        let at=local::iso(self.time)?;
+        let me=self.member;
+        let repo=self.repo;
+        if x.b("fresh"){
+            change(assets::SQL_STARTSESSION,bind![self.key,me,repo,self.request.s("tool"),&at,&at])?;
+        }else{
+            change("UPDATE sessions SET last_seen_at=?,ended_at=NULL WHERE id=? AND member_id=?",bind![at,self.key,me])?;
+        }
+        acknowledge(me,self.request)?;
+        let names=db::members()?.list().iter().map(|v|v.get("name").clone()).collect::<Vec<_>>();
+        let mut recent=Vec::new();
+        if x.b("start"){
+            for row in all(assets::SQL_RECENT,bind![repo,local::iso(self.time-7*DAY)?])?.list(){
+                let mut r=row.clone();
+                r.set("lastSeenMs",local::millis(row.s("last_seen_at")));
+                recent.push(r);
+            }
+        }
+        let count=one(assets::SQL_SIMPLE,bind![me,repo])?;
+        if count.n("special")==0{
+            self.simple=true;
+            return Ok(obj!("names":names,"recent":recent,"count":count.n("n")));
+        }
+        let mut refs=HashMap::<String,usize>::new();
+        let mut index=|s:&str|{
+            if s.is_empty(){return V::Null;}
+            let n=refs.len();
+            V::from(*refs.entry(s.to_string()).or_insert(n))
+        };
+        let mut queue=Vec::new();
+        let mut dates=HashMap::<String,i64>::new();
+        for row in all(assets::SQL_QUEUE,bind![me,repo])?.list(){
+            self.ids.push(row.get("id").clone());
+            let sender=index(row.s("sender_member_id"));
+            let delivered=row.s("delivered_at");
+            let asker=row.s("asker_session");
+            if delivered.is_empty()&&asker.is_empty(){queue.push(sender);continue;}
+            let age=if delivered.is_empty(){V::Null}else{
+                let then=*dates.entry(delivered.to_string()).or_insert_with(||local::millis(delivered));
+                V::from(self.time.saturating_sub(then))
+            };
+            queue.push(V::List(vec![sender,age,row.get("attempts").clone(),index(row.s("delivered_session")),index(asker)]));
+        }
+        let mut live=Vec::new();
+        for row in all(assets::SQL_LIVE,bind![me,repo,local::iso(self.time-ONLINE)?])?.list(){live.push(index(row.s("id")));}
+        Ok(obj!("names":names,"recent":recent,"queue":queue,"live":live,"here":index(self.key),"cli":index("cli")))
+    }
+    fn page(&mut self,positions:&V)->Outcome{
+        if positions.list().is_empty()||positions.list().len()>16{return Err(fail(500,"送达分页请求超出范围"));}
+        let mut ids=Vec::new();
+        if self.simple{
+            let offset=positions.at(0).int();
+            let rows=all(assets::SQL_PREFIX,bind![self.member,self.repo,positions.list().len(),offset])?;
+            for row in rows.list(){ids.push(row.get("id").clone());}
+        }else{
+            for pos in positions.list(){
+                let id=self.ids.get(pos.int() as usize).ok_or_else(||fail(500,"送达索引不在当前事务内"))?;
+                ids.push(id.clone());
+            }
+        }
+        self.fetched.extend_from_slice(&ids);
+        messages(assets::SQL_PAGE,bind![V::List(ids).encode(),self.member,self.repo])
+    }
+}
+impl Port for Mailbox<'_>{
+    fn effect(&mut self,name:&str,arg:V)->Outcome{
+        match name{
+            "open" if !self.opened&&!self.key.is_empty()=>self.open(&arg),
+            "page" if self.opened=>self.page(&arg),
+            _=>Err(fail(500,"读取不属于当前会话")),
+        }
+    }
+}
+
+pub fn deliver(name:&str,member:&V,data:&V,hints:bool)->Outcome{
+    let p=service::run(&obj!("action":"delivery","data":data))?;
+    let repo=p.s("repoId");
+    db::require_repo(repo)?;
+    let key=format!("{}:{}",p.s("tool"),p.s("sessionId"));
+    let kind=match name{"start"=>"start","stopCheck"=>"stop",_=>"activity"};
+    let me=member.s("id");
+    transaction(||{
+        let session=one("SELECT member_id,repo_id FROM sessions WHERE id=?",bind![&key])?;
+        let mut mailbox=Mailbox::new(me,repo,&key,&p);
+        let at=mailbox.time;
+        let plan=delivery::run(&mut mailbox,&obj!("action":"deliver","member":member,"repoId":repo,"key":&key,
+            "kind":kind,"session":session,"since":at-ONLINE,"delay":10000,"options":options(at,hints,true)?))?;
+        let response=plan.get("response");
+        let ids=response.a("ids");
+        if !mailbox.opened||ids.iter().enumerate().any(|(i,n)|mailbox.fetched.get(i).map(V::str)!=Some(n.str())){
+            return Err(fail(500,"送达清单和正文不一致"));
+        }
+        mark(ids,me,&key,!p.has("acks"))?;
+        Ok(response.clone())
+    })
+}
+
+pub fn answers(me:&str,body:&V,hints:bool)->Outcome{
+    let p=service::run(&obj!("action":"answers","data":body))?;
+    let repo=p.s("repoId");
+    let id=p.s("question");
+    db::require_repo(repo)?;
+    transaction(||{
+        let mut box_=Mailbox::new(me,repo,"",&p);
+        let rows=messages(assets::SQL_ANSWERS,bind![me,repo,id,"cli"])?;
+        let result=delivery::run(&mut box_,&obj!("action":"answers","repoId":repo,"memberId":me,"id":id,
+            "options":options(now(),hints,false)?,"question":db::notice(id)?,"answers":&rows,"asked":dispatch::presence(repo,id)?))?;
+        if result.a("ids").len()!=rows.list().len()||rows.list().iter().enumerate().any(|(i,n)|result.get("ids").at(i).str()!=n.s("id")){
+            return Err(fail(500,"回答清单和正文不一致"));
+        }
+        mark(result.a("ids"),me,"cli",false)?;
+        Ok(result)
+    })
+}
+
+pub fn read(name:&str,me:&str,query:&V,hints:bool)->Outcome{
+    let repo=query.s("repoId");
+    db::require_repo(repo)?;
+    let mut box_=Mailbox::new(me,repo,"",query);
+    if name=="inbox"{
+        let history=matches!(query.s("all"),"1"|"true");
+        let rows=if history{messages(assets::SQL_INBOXALL,bind![me,repo,local::iso(now()-7*DAY)?])?}
+            else{messages(assets::SQL_INBOXNEW,bind![me,repo])?};
+        return delivery::run(&mut box_,&obj!("action":"inbox","all":history,"options":options(now(),hints,false)?,"rows":rows));
+    }
+    let id=query.s("id");
+    if id.is_empty(){return Err(fail(400,"缺少 id"));}
+    let row=one("SELECT n.*,m.name AS sender_name,q.summary AS question FROM notices n
+        LEFT JOIN members m ON m.id=n.sender_member_id LEFT JOIN notices q ON q.id=n.reply_to WHERE n.id=? AND n.repo_id=?",bind![id,repo])?;
+    let latest=if row.s("type")=="question"{one(assets::SQL_LATEST,bind![me,repo,id])?}else{V::Null};
+    delivery::run(&mut box_,&obj!("action":"lookup","row":row,"id":id,"memberId":me,"repoId":repo,
+        "recipient":db::recipient(id,me)?,"latest":latest))
+}

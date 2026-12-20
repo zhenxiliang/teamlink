@@ -1,0 +1,162 @@
+//! Protocol-2 request dispatch. The platform owns sockets/TLS and Ed25519;
+//! authenticated principals, routes and all state transitions stay here.
+use std::collections::{HashSet,VecDeque};
+use crate::{assets,db,dispatch,fail,http,local::{self,Text},pickup,
+    platform::{call,line,mono,now},server,team,value,Outcome,V};
+
+const SKEW:i64=300000;
+const UPGRADE:&str="这台设备没有登记，或者已经被管理员吊销：找管理员要一个邀请码，重新运行接入命令";
+
+fn decode(s:&str)->Text{
+    let mut out=Vec::with_capacity(s.len());
+    let mut bytes=s.bytes();
+    while let Some(b)=bytes.next(){
+        match b{
+            b'+'=>out.push(b' '),
+            b'%'=>{
+                let hex=|d:Option<u8>|d.and_then(|x|(x as char).to_digit(16)).ok_or_else(||fail(400,"请求参数编码有误"));
+                let a=hex(bytes.next())?;
+                let b=hex(bytes.next())?;
+                out.push((16*a+b) as u8);
+            }
+            _=>out.push(b),
+        }
+    }
+    String::from_utf8(out).map_err(|_|fail(400,"请求参数不是 UTF-8"))
+}
+fn query(args:&str)->Outcome{
+    let mut out=obj!();
+    for pair in args.split('&').filter(|w|!w.is_empty()){
+        let (key,val)=pair.split_once('=').unwrap_or((pair,""));
+        let key=decode(key)?;
+        if out.has(&key)||out.pairs().len()>=32{return Err(fail(400,"重复或过多的查询参数"));}
+        out.set(&key,decode(val)?);
+    }
+    Ok(out)
+}
+
+struct Auth {
+    seen:HashSet<String>,
+    expiry:VecDeque<(i64,String)>,
+}
+impl Auth {
+    fn authenticate(&mut self,request:&V)->Outcome{
+        let h=request.get("headers");
+        let device=h.s("x-tl-device");
+        let ts=h.s("x-tl-ts");
+        let sig=h.s("x-tl-sig");
+        if device.is_empty()||ts.is_empty()||sig.is_empty(){return Err(fail(401,"缺少签名"));}
+        let at=now();
+        if ts.len()>15||!ts.bytes().all(|b|b.is_ascii_digit())||(at-ts.parse::<i64>().unwrap_or(0)).abs()>SKEW{
+            return Err(fail(401,"签名已过期，检查本机时间"));
+        }
+        if sig.len()!=88{return Err(fail(401,"签名格式不对"));}
+        let key=db::one("SELECT member_id,public_key FROM devices WHERE id=?",bind![device])?;
+        if key.nil(){return Err(fail(401,UPGRADE));}
+        let text=http::signed_text(request.s("method"),request.s("path"),ts,request.s("body"))?;
+        if !call("verify",obj!("key":key.get("public_key"),"signature":sig,"text":text))?.yes(){return Err(fail(401,"签名无效"));}
+        while let Some((expires,_))=self.expiry.front(){
+            if *expires>=at{break;}
+            if let Some((_,s))=self.expiry.pop_front(){self.seen.remove(&s);}
+        }
+        if self.seen.contains(sig){return Err(fail(401,"重复的请求"));}
+        if self.seen.len()>=100000{return Err(fail(503,"请求窗口已满，请稍后重试"));}
+        self.seen.insert(sig.to_string());
+        self.expiry.push_back((at+2*SKEW,sig.to_string()));
+        let user=db::member(key.s("member_id"))?;
+        if user.nil(){return Err(fail(401,"成员不存在"));}
+        Ok(user)
+    }
+    fn handle(&mut self,dir:&str,request:&V)->Outcome{
+        let method=request.s("method");
+        let path=request.s("path");
+        let (url,params)=path.split_once('?').unwrap_or((path,""));
+        let endpoint=assets::ROUTES.iter().find(|(_,m,p)|*m==method&&*p==url).map(|r|r.0).unwrap_or("");
+        if endpoint=="health"{return Ok(obj!("ok":true,"protocol":2));}
+        let h=request.get("headers");
+        let current=h.s("x-teamlink-protocol").parse::<i64>().unwrap_or(0)>=2;
+        let hints=h.s("x-teamlink-features").parse::<i64>().unwrap_or(0)>=1;
+        let public=endpoint=="join"||(!current&&method=="POST"&&url=="/api/join");
+        if !url.starts_with("/api/")||(current&&!url.starts_with("/api/v2/")){return Err(fail(404,"没有这个接口"));}
+        let user=if public{V::Null}else{self.authenticate(request)?};
+        if !current&&!public{
+            let text="本机连接器过旧，请升级到支持协议 2 的 TeamLink。";
+            if method=="POST"&&matches!(url,"/api/sessions/start"|"/api/sessions/stop-check"|"/api/activity"){
+                let mut overflow=Vec::new();
+                if url!="/api/activity"{overflow.push(obj!("id":"teamlink","title":text));}
+                return Ok(obj!("notices":V::List(vec![]),"retractions":V::List(vec![]),"overflow":overflow));
+            }
+            return Err(fail(if url=="/api/notices"{429}else{426},text));
+        }
+        let raw=request.s("body");
+        let body=if raw.is_empty(){obj!()}else{value::external(raw).ok_or_else(||fail(400,"请求体不是合法的 JSON"))?};
+        if !body.is_map(){return Err(fail(400,"请求体必须是 JSON 对象"));}
+        if public{return team::join(&body);}
+        let member=user.s("id");
+        match endpoint{
+            "whoami"=>Ok(obj!("member":user)),
+            "repos"=>db::repos(),
+            "start"|"activity"|"stopCheck"=>pickup::deliver(endpoint,&user,&body,hints),
+            "acks"|"end"=>pickup::confirm(endpoint,member,&body),
+            "send"=>dispatch::send(dir,member,&body),
+            "takeAnswers"=>pickup::answers(member,&body,hints),
+            "notice"|"inbox"=>pickup::read(endpoint,member,&query(params)?,hints),
+            "pending"|"thread"=>dispatch::inspect(endpoint,member,&query(params)?),
+            _=>Err(fail(404,"没有这个接口")),
+        }
+    }
+}
+
+fn housekeeping(dir:&str)->Outcome {
+    // Never discard old notices when the safety snapshot could not be saved.
+    team::backup(dir,true)?;
+    team::prune()
+}
+fn serve(dir:&str)->Outcome{
+    let mut auth=Auth{seen:HashSet::new(),expiry:VecDeque::new()};
+    let mut due=mono()+3600000;
+    loop {
+        if mono()>=due{
+            if let Err(e)=housekeeping(dir){eprintln!("维护未完成：{}",e.message);}
+            due=mono()+3600000;
+        }
+        let request=call("next",V::Null)?;
+        if request.b("stop"){return Ok(V::Null);}
+        if request.b("idle"){continue;}
+        let (status,body)=match auth.handle(dir,&request){
+            Ok(data)=>(200,data),
+            Err(e) if e.status==500=>{eprintln!("本地服务错误：{}",e.message);(500,obj!("error":"服务器内部错误"))},
+            Err(e)=>(e.status,obj!("error":e.message)),
+        };
+        let raw=body.encode();
+        let id=request.get("id");
+        if raw.len()>16*1024*1024{
+            call("reply",obj!("id":id,"status":413,"text":obj!("error":"响应过大，请缩小查询范围").encode()))?;
+        }else{call("reply",obj!("id":id,"status":status,"text":raw))?;}
+    }
+}
+pub fn start(dir:&str,opts:&V)->Outcome {
+    let host=match opts.s("host"){""|"localhost"=>"127.0.0.1",s=>s};
+    let port=server::number(opts,"port",7420,0,65535)?;
+    let tls=opts.has("cert")&&opts.has("key");
+    if !tls&&host!="127.0.0.1"&&host!="::1"{return Err(fail(400,"非本机监听需要同时指定 --cert 和 --key。"));}
+    if opts.has("cert")!=opts.has("key"){return Err(fail(400,"--cert 和 --key 要一起给"));}
+    let mut config=obj!("host":host,"port":port);
+    if tls{
+        for name in ["cert","key"]{
+            let file=local::absolute(opts.s(name))?;
+            let pem=local::read(&file)?;
+            if pem.str().is_empty(){return Err(fail(400,format!("读不了 {name} 文件")));}
+            config.set(name,pem);
+        }
+    }
+    let bound=call("listen",config)?;
+    let scheme=if tls{"https"}else{"http"};
+    let authority=if host.contains(':'){format!("[{host}]")}else{host.to_string()};
+    let result=housekeeping(dir).and_then(|_|{
+        line(&format!("TeamLink · {scheme}://{authority}:{} · 协议 2",bound.int()))?;
+        serve(dir)
+    });
+    call("drain",V::Null)?;
+    result
+}

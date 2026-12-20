@@ -1,0 +1,15 @@
+TeamLink · 团队服务（默认只监听本机）
+  teamlink server init --repo <Git 地址> [--data <目录>]
+  teamlink server start [--port 7420] [--host 127.0.0.1] [--cert <证书> --key <私钥>]
+  teamlink server add-repo --repo <Git 地址>
+  teamlink server invite [--count 1] [--days 7] [--for <已有成员>]
+  teamlink server members
+  teamlink server rename-member --name <名字> --to <新名字>
+  teamlink server remove-member --name <名字>
+  teamlink server revoke-device --device <设备号>
+  teamlink server stats [--days 30]
+  teamlink server policy [--allow-domain <域名>] [--remove-domain <域名>]
+  teamlink server backup
+  teamlink server check
+各命令均可在子命令后加 --data 指向同一数据目录（默认 .teamlink-server/）。
+除 start 外支持 --json。邀请码只用一次，按私密信息保管。

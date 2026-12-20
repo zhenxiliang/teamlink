@@ -1,0 +1,104 @@
+//! Repository-level metrics. Local administrator command only; no HTTP route.
+use crate::{assets,db::{self,all,DAY},knowledge,local,notebook::Vocabulary,
+    platform::{line,now},render,Outcome,V};
+
+fn half(twice:&V)->V{
+    if twice.nil(){return V::Null;}
+    let n=twice.int();
+    if n%2==0{return V::from(n/2);}
+    V::Decimal(format!("{}{}.5",if n<0{"-"}else{""},n.abs()/2))
+}
+
+fn report(repo:&V,days:i64,at:i64)->Outcome{
+    let id=repo.s("id");
+    let since=local::iso(at-days*DAY)?;
+    let questions=all(assets::SQL_QUESTIONS,bind![id,&since])?;
+    let basis=all(assets::SQL_BASIS,bind![id,&since])?;
+    let messages=db::count(assets::SQL_MESSAGES,bind![id,&since,"teamlink"])?;
+    let most=all(assets::SQL_MOST,bind![id,&since,5])?;
+    let mut delivered=Vec::new();
+    for d in all(assets::SQL_DELIVERIES,bind![id,&since,"teamlink"])?.list(){
+        let latency=if d.get("acked_at").nil(){V::Null}else{
+            V::from(local::millis(d.s("acked_at"))-local::millis(d.s("created_at")))
+        };
+        delivered.push(V::List(bind![latency,d.n("attempts")]));
+    }
+    let mut waits=Vec::new();
+    let mut features=Vec::new();
+    let mut words=Vocabulary::new();
+    for q in questions.list(){
+        let created=local::millis(q.s("created_at"));
+        let delay=if q.get("first").nil(){V::Null}else{V::from(local::millis(q.s("first"))-created)};
+        waits.push(V::List(bind![at-created,delay]));
+        features.push(words.encode(q.s("summary"))?);
+    }
+    let metrics=knowledge::run(&obj!("action":"metrics","questions":waits,"basis":basis,"deliveries":delivered))?;
+    let groups=knowledge::run(&obj!("action":"repeat","features":features))?;
+    let asker=|index:&V|{
+        let q=questions.at(index.int() as usize);
+        if q.s("sender_member_id")=="teamlink"{V::from("teamlink 服务器")}
+        else if q.get("asker").nil(){V::from("已移出团队的成员")}else{q.get("asker").clone()}
+    };
+    let mut repeated=Vec::new();
+    for group in groups.list(){
+        let mut askers=Vec::new();
+        for n in group.list(){
+            let who=asker(n);
+            if !askers.iter().any(|a:&V|a.str()==who.str()){askers.push(who);}
+        }
+        let q=questions.at(group.at(0).int() as usize);
+        repeated.push(obj!("count":group.list().len(),"summary":q.get("summary"),"askers":askers));
+    }
+    let mut stale=Vec::new();
+    for index in metrics.a("stale"){
+        let q=questions.at(index.int() as usize);
+        stale.push(obj!("asker":asker(index),"summary":q.get("summary"),"to":db::decode_list(q.get("to_names")),
+            "ageMs":at-local::millis(q.s("created_at"))));
+    }
+    Ok(obj!("repo":repo,"since":since,"until":local::iso(at)?,"questions":questions.list().len(),"answered":metrics.get("answered"),
+        "answerMedianMs":half(metrics.get("wait")),"unansweredCount":metrics.get("unansweredCount"),
+        "unanswered":stale,"basis":metrics.get("basis"),"messages":messages,
+        "deliveryMedianMs":half(metrics.get("latency")),"resent":metrics.get("resent"),"askedMost":most,"repeated":repeated))
+}
+
+pub fn run(days:i64)->Outcome{
+    let mut out=Vec::new();
+    let at=now();
+    db::exec("BEGIN")?;
+    let result=(||{
+        for repo in db::repos()?.list(){out.push(report(repo,days,at)?);}
+        Ok(V::List(out))
+    })();
+    db::exec("ROLLBACK")?;
+    result
+}
+
+fn duration(value:&V)->String{
+    if value.nil(){return "暂无样本".to_string();}
+    let ms=if let V::Decimal(s)=value{s.split('.').next().unwrap_or("0").parse::<i64>().unwrap_or(0)+1}else{value.int()};
+    let (unit,name)=if ms<60000{(1000,"秒")}else if ms<3600000{(60000,"分钟")}else if ms<DAY{(3600000,"小时")}else{(DAY,"天")};
+    format!("{} {name}",(ms.max(0)+unit/2)/unit)
+}
+
+pub fn display(result:&V)->Outcome{
+    if result.list().is_empty(){return line("尚未登记仓库。");}
+    for r in result.list(){
+        let since=r.s("since").chars().take(10).collect::<String>();
+        let until=r.s("until").chars().take(10).collect::<String>();
+        line(&format!("{} · {since} 至 {until}",r.get("repo").s("id")))?;
+        line(&format!("  提问 {}，已答 {}；首答中位时间 {}。",r.n("questions"),r.n("answered"),duration(r.get("answerMedianMs"))))?;
+        line(&format!("  通知 {}，确认送达中位时间 {}，发生重发的收件记录 {}。",r.n("messages"),duration(r.get("deliveryMedianMs")),r.n("resent")))?;
+        if r.n("unansweredCount")>0{
+            line(&format!("  超过一天仍未回答：{} 条。",r.n("unansweredCount")))?;
+            for q in r.a("unanswered"){
+                line(&format!("    {} · {}前：{}",render::flat(q.s("asker")),duration(q.get("ageMs")),render::excerpt(q.s("summary"),50)))?;
+            }
+        }
+        let b=r.get("basis");
+        line(&format!("  本人写的 {}，本人确认 {}，查证过 {}，推测 {}，未标依据 {}。",b.n("person"),b.n("confirmed"),b.n("checked"),b.n("guess"),b.n("none")))?;
+        for group in r.a("repeated"){
+            line(&format!("  可能重复 {} 次：{}。核实后可记入团队事实。",group.n("count"),render::excerpt(group.s("summary"),50)))?;
+        }
+    }
+    Ok(V::Null)
+}
