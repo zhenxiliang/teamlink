@@ -138,6 +138,34 @@ class NativeContract(unittest.TestCase):
         self.assertTrue(claude.is_symlink())
         self.assertEqual(claude.read_text().count('teamlink:start'),1)
 
+    def test_repository_binding_is_verified_before_replacing_config(self):
+        a,_=self.pair()
+        cfg=a.path/'.teamlink.json'
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()),'other':{'keep':True}}))
+        old=cfg.read_bytes()
+        self.assertIn('未登记',a.cli('link','--repo-id','r_missing',code=1))
+        self.assertEqual(cfg.read_bytes(),old)
+        second=self.f.admin('add-repo','--repo','https://example.org/team/two.git')['repoId']
+        a.cli('link')
+        self.assertEqual(cfg.read_bytes(),old)
+        a.cli('link','--repo-id',second)
+        self.assertEqual(json.loads(cfg.read_text())['repoId'],second)
+        self.assertEqual(json.loads(cfg.read_text())['other'],{'keep':True})
+        cfg.unlink()
+        self.assertIn('--repo-id',a.cli('link',code=1))
+        self.assertFalse(cfg.exists())
+
+    def test_status_links_to_decisions_and_never_marks_read(self):
+        a,b=self.pair()
+        q=a.send('ask',b.name,'结算日期？')
+        ans=b.send('reply',q,'可能周一','--basis','推测')
+        s=a.obj('status')
+        self.assertEqual((s['waiting'],s['replies'],s['needsCheck']),(0,1,1))
+        self.assertIn('teamlink replies --needs-check',a.cli('status'))
+        self.assertEqual(self.f.query('SELECT delivered_at,acked_at FROM recipients WHERE notice_id=?',(ans,)),[(None,None)])
+        b.send('reply',q,'周二','--basis','查证过')
+        self.assertEqual(a.obj('status')['needsCheck'],0)
+
     def test_invalid_inputs_never_create_managed_files(self):
         a,_=self.pair()
         config=a.path/'.codex/hooks.json'

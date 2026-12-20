@@ -145,7 +145,7 @@ impl Port for Reader {
 fn status(ctx:&Context,json:bool)->Outcome {
     let counts=queue::counts(ctx)?;
     let mut summary=obj!("server":&ctx.server,"repoId":&ctx.repo,"name":ctx.id.get("name"),"outbox":&counts,
-        "online":false,"toMe":V::Null,"waiting":V::Null,"runtime":"rattle-macos-arm64");
+        "online":false,"toMe":V::Null,"waiting":V::Null,"replies":V::Null,"needsCheck":V::Null,"runtime":"rattle-macos-arm64");
     let mut hooks=Vec::new();
     for tool in ["codex","claude"]{
         let last=local::json(&ctx.tree.data(&format!("last-hook-{tool}.json"))).unwrap_or(V::Null);
@@ -163,9 +163,13 @@ fn status(ctx:&Context,json:bool)->Outcome {
             summary.set("online",true);
             summary.set("name",who.get("member").get("name"));
             let q=obj!("repoId":&ctx.repo,"direction":"all","limit":"1","page":"1");
-            if let Ok(p)=ctx.request("pending",q,3000){
+            if let Ok(p)=ctx.request("pending",q.clone(),3000){
                 summary.set("toMe",p.get("toMe"));
                 summary.set("waiting",p.get("waiting"));
+                if let Ok(r)=ctx.request("replies",q,2000) {
+                    summary.set("replies",r.get("total"));
+                    summary.set("needsCheck",r.get("needsCheck"));
+                }
             }
         }
     }
@@ -176,6 +180,10 @@ fn status(ctx:&Context,json:bool)->Outcome {
     if !summary.get("toMe").nil()&&!summary.get("waiting").nil(){
         line(&format!("待我回答 {} 条，我在等 {} 条。详情：teamlink pending",summary.n("toMe"),summary.n("waiting")))?;
     }else{line("未能确认当前待答数量。")?;}
+    if !summary.get("replies").nil() && !summary.get("needsCheck").nil() {
+        let action = if summary.n("needsCheck")>0 { "teamlink replies --needs-check" } else { "teamlink replies" };
+        line(&format!("已收到 {} 组回答，{} 组仍需核实。详情：{action}",summary.n("replies"),summary.n("needsCheck")))?;
+    }
     line(&format!("待发 {} 条，退回 {} 条。{}",counts.n("pending"),counts.n("failed"),if counts.n("pending")>0{"手动补发：teamlink retry"}else{""}))?;
     if hooks.is_empty(){line("本工作区尚无 hook 运行记录；手动收件用 teamlink inbox。")?;}
     for h in hooks{line(&format!("hook：{}",h.str()))?;}

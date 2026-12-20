@@ -225,6 +225,55 @@ try {
   assert.equal(statSync(hooksFile).mtimeMs,then);
   assert.equal((readFileSync(agents,'utf8').match(/teamlink:start/g)||[]).length,1);
   console.log('PASS isolated setup, no-op reinstall, non-TeamLink entries and broken markers preserved');
+  // Independent Node signing oracle. The running service is a disposable
+  // loopback instance; no request uses an actual team account or domain.
+  const {generateDeviceKeys,signRequest}=await import('../../src/shared/crypto.ts');
+  const {randomUUID}=await import('node:crypto');
+  const keys=generateDeviceKeys();
+  const invitation=engine.store.createInvite();
+  const joinData={name:'test-editor',invite:invitation,publicKey:keys.publicKey,deviceName:'test-only'};
+  const attempts=await Promise.allSettled([call(url,null,'join',joinData),call(url,null,'join',{...joinData,name:'other-editor'})]);
+  assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1);
+  assert.equal(attempts.find(x=>x.status==='rejected').reason.status,403);
+  const account={...attempts.find(x=>x.status==='fulfilled').value, privateKey:keys.privateKey};
+  const route='/api/v2/whoami';
+  const headersAt=ts=>({'x-teamlink-protocol':'2','x-tl-device':account.deviceId,
+    'x-tl-ts':ts,'x-tl-sig':signRequest(keys.privateKey,'GET',route,ts,'')});
+  async function who(headers) {
+    const r=await fetch(url+route,{headers});
+    assert.equal(r.headers.get('x-teamlink-protocol'),'2');
+    await r.text();
+    return r.status;
+  }
+  const once=headersAt(String(Date.now()));
+  assert.equal(await who({'x-teamlink-protocol':'2'}),401);
+  assert.equal(await who(headersAt(String(Date.now()-600000))),401);
+  assert.equal(await who(once),200);
+  assert.equal(await who(once),401);
+  console.log('PASS simultaneous single-use join, device verification, expired and repeated request refusal');
+  const payload={repoId,type:'message',to:[b.name],summary:'会话并发发送',tool:'codex',sessionId:'test-atomic',clientId:randomUUID()};
+  const send=fields=>call(url,account,'send',{...payload,...fields});
+  const total=()=>engine.store.get('SELECT count(*) n FROM notices WHERE sender_member_id=?',account.memberId).n;
+  const first=await Promise.all(Array.from({length:12},()=>send({})));
+  assert.equal(new Set(first.map(x=>x.id)).size,1);
+  assert.equal(total(),1);
+  const nextId=randomUUID();
+  engine.store.db.exec("CREATE TRIGGER interrupt_commit BEFORE INSERT ON recipients BEGIN SELECT RAISE(ABORT,'fixture: write interrupted'); END");
+  try {
+    await assert.rejects(send({clientId:nextId}),e=>e.status===500);
+    assert.equal(total(),1);
+  } finally { engine.store.db.exec('DROP TRIGGER interrupt_commit'); }
+  const recovered=await send({clientId:nextId});
+  assert.equal((await send({clientId:nextId})).id,recovered.id);
+  assert.equal(total(),2);
+  const batch=await Promise.allSettled(Array.from({length:34},(_,i)=>send({clientId:randomUUID(),summary:'批次第 '+i+' 条'})));
+  assert.equal(batch.filter(x=>x.status==='fulfilled').length,28);
+  assert.equal(batch.filter(x=>x.status==='rejected'&&x.reason.status===429).length,6);
+  assert.equal(total(),30);
+  assert.equal((await send({})).id,first[0].id);
+  assert.equal(total(),30);
+  assert.equal(engine.store.get('PRAGMA integrity_check').integrity_check,'ok');
+  console.log('PASS concurrent repeat IDs, interrupted recipient write rolls back, exact quota under fan-in, replay after quota');
 } finally {
   await server.close();engine.store.db.close();
   rmSync(dir,{force:true,recursive:true});

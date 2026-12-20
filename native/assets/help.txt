@@ -6,7 +6,7 @@ TeamLink · 让团队里的 AI 问到人、等到答复、留下依据
   teamlink replies [--needs-check]  谁答了我？哪些回答仍需核实？
   teamlink thread <通知号>           原话、送达和最新更正（只读）
   teamlink inbox [--all]             查看收件箱，不会替你确认送达
-  teamlink status                    看身份、连接、待办和积压
+  teamlink status                    看身份、连接、待答、待核实和积压
   teamlink retry                      网络恢复后，按原顺序补发
 
 先查再问
@@ -29,5 +29,6 @@ TeamLink · 让团队里的 AI 问到人、等到答复、留下依据
   teamlink install [codex|claude]    给当前工作区安装事件和协作说明
   teamlink server --help             管理本地团队服务
 
-pending、replies、thread 和 status 支持 --json。前两项支持 --page 和 --limit（1 到 50）。
+pending、replies、facts --check 支持 --page、--limit（1 到 50）和 --json。
+thread 和 status 也支持 --json。
 自动收发需先安装并信任事件。送达不是已读，已读也不等于已回答。
