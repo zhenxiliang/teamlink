@@ -51,6 +51,10 @@
     "GET",
     "/api/v2/pending"
   ],
+  "replies": [
+    "GET",
+    "/api/v2/replies"
+  ],
   "thread": [
     "GET",
     "/api/v2/thread"

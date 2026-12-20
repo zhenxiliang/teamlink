@@ -47,7 +47,7 @@ WHERE r.member_id = ? AND n.repo_id = ? AND r.acked_at IS NULL AND r.delivered_a
 SELECT n.id, n.sender_member_id, n.type, n.summary, n.claims, n.reply_to, n.created_at, n.via, n.basis,
 m.name AS sender_name, q.summary AS question, r.attempts FROM recipients r JOIN notices n ON n.id = r.notice_id LEFT JOIN members m ON m.id = n.sender_member_id
 LEFT JOIN notices q ON q.id = n.reply_to
-WHERE r.member_id = ? AND n.repo_id = ? AND n.type = 'answer' AND n.reply_to = ? ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1
+WHERE r.member_id = ? AND n.repo_id = ? AND n.type = 'answer' AND n.reply_to = ? ORDER BY n.rowid DESC LIMIT 1
 
 -- query: presence
 SELECT m.name, MAX(s.ended_at IS NULL AND s.last_seen_at >= ?) AS online, MAX(s.last_seen_at) AS lastSeenAt

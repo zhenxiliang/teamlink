@@ -202,7 +202,7 @@ pub fn run(io: &mut dyn Port, x: &V) -> Outcome {
         "fact" => fact(io, x),
         "facts" => facts(io, x),
         "inbox" => inbox(io, x),
-        "pending" | "thread" => crate::conversation::command(io, x),
+        "pending" | "replies" | "thread" => crate::conversation::command(io, x),
         _ => Err(fail(400, "unknown command")),
     }
 }

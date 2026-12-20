@@ -98,3 +98,60 @@ test('待答按方向过滤、分页有稳定顺序；收件人与发件人只�
   assert.match(await fails(bob,'thread','../other'), /用法|通知号/);
   assert.ok(memberId('alice'));
 });
+
+test('回答页只列我提问收到的最新版本，区分仍需核实、可作为来源，不改变投递状态',async()=>{
+  fresh();
+  // fresh 只结清送达，不删除历史；本例用还没有提过问的 dave。
+  const {dave,bob,carol}=devs;
+  await as(dave,'ask','bob','数据库是哪版？');
+  const q=latestNotice().id;
+  await as(bob,'reply',q,'可能是十三','--basis','推测');
+  const guess=latestNotice().id;
+  const view=async(...args:string[])=>JSON.parse(await as(dave,'replies','--json',...args));
+  engine.store.run("UPDATE notices SET via='person' WHERE id=?",guess);
+  assert.match(await as(dave,'thread',guess),/最新.*推测/);
+  const first=await view('--needs-check');
+  assert.deepEqual([first.total,first.needsCheck,first.items.length],[1,1,1]);
+  assert.equal(first.items[0].answerId,guess);
+  assert.equal(first.items[0].canRecord,false);
+  assert.equal(JSON.parse(await as(carol,'replies','--json')).total,0);
+  assert.equal(JSON.parse(await as(bob,'replies','--json')).total,0);
+  await as(bob,'reply',q,'十五','--basis','查证过');
+  const latest=latestNotice().id;
+  engine.store.run('UPDATE notices SET created_at=? WHERE id IN (?,?)',engine.store.now(),guess,latest);
+  const corrected=await view();
+  assert.equal(corrected.items[0].questionId,q);
+  assert.equal(corrected.items[0].answerId,latest);
+  assert.equal(corrected.items[0].answerCount,2);
+  assert.equal(corrected.items[0].canRecord,true);
+  assert.deepEqual([corrected.total,corrected.needsCheck,corrected.more],[1,0,false]);
+  assert.deepEqual((await view('--needs-check')).items,[]);
+  assert.match(await as(dave,'replies'),/查证过.*十五/);
+  assert.ok(!delivered(latest,'dave')&&!delivered(guess,'dave'));
+  await as(dave,'ask','carol','第二区的时区？');
+  const other=latestNotice().id;
+  await as(carol,'reply',other,'也许东八区','--basis','推测');
+  assert.ok((await view('--limit=1')).more);
+  const another=engine.addRepo('test://another-inbox').id;
+  assert.equal((await signed(dave,'GET',`/api/v2/replies?repoId=${another}`)).body.total,0);
+  assert.equal((await signed(dave,'GET',`/api/v2/replies?repoId=${repoId}&direction=to-me`)).status,400);
+  assert.equal((await view('--needs-check')).items[0].questionId,other);
+  assert.equal((await view('--limit','1','--page','2')).items[0].questionId,q);
+  assert.match(await fails(dave,'replies','--to-me'),/用法/);
+  assert.match(await fails(dave,'replies','--limit=51'),/用法/);
+});
+
+test('超过二十条更正时保留真实总数，按实际写入顺序截取最后二十条',async()=>{
+  fresh();
+  const {alice,bob}=devs;
+  await as(alice,'ask','bob','提交问题');
+  const q=latestNotice().id;
+  const member=engine.store.member(memberId('bob'))!;
+  for(let i=0;i<24;i++){
+    engine.send(member,{repoId,type:'answer',to:[],replyTo:q,summary:'第'+i+'版',claims:[],sessionKey:null,clientId:null,basis:'checked'});
+  }
+  const history=JSON.parse(await as(alice,'thread',q,'--json'));
+  assert.equal(history.answerCount,24);
+  assert.equal(history.answers.length,20);
+  assert.deepEqual(history.answers.map((a:{summary:string})=>a.summary),Array.from({length:20},(_,i)=>'第'+(i+4)+'版'));
+});

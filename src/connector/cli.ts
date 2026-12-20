@@ -22,6 +22,7 @@ AI 常用
         查证过＝你在本机或系统里查到的，推测＝你猜的；AI 回答必须写，本人在终端里回答可以不写
   teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]
         查未答提问，包括已确认送达但还没有回答的。--to-me 只看等我回答的，--waiting 只看我在等的
+  teamlink replies [--needs-check] [--limit N] [--page N] [--json]  我的提问收到的最新回答，哪些还需核实
   teamlink thread <通知号> [--json]       只读查看送达状态、原问题和更正。ask、reply、notify 加 --track 可拿到追踪命令
   teamlink facts [关键词…]                 查团队事实（${FACTS_DIR}/）：问队友之前先查，有了就不用问
   teamlink fact "<主题>" ["<事实>"] [--from <通知号>] [--basis 本人确认|查证过]
@@ -79,6 +80,7 @@ export async function runCli(argv: string[], cwd = process.cwd(), print: (s: str
     case 'fact':
     case 'facts':
     case 'pending':
+    case 'replies':
     case 'thread':
     case 'inbox': {
       const { runMessage } = await import('./messages.ts');

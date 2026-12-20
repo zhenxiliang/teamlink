@@ -23,6 +23,7 @@ interface Operations {
   takeAnswers: [{ repoId: string; question: string }, TakeAnswersResponse];
   notice: [{ repoId: string; id: string }, NoticeItem];
   pending: [{ repoId: string; page: string; limit: string; direction: string }, Record<string, unknown>];
+  replies: Operations['pending'];
   thread: [{ repoId: string; id: string }, Record<string, unknown>];
   inbox: [{ repoId: string; all?: string }, InboxResponse];
 }

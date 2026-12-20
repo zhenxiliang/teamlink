@@ -139,8 +139,17 @@ def acceptance(f):
         assert a.obj('thread',q)['recipients'][0]['state']=='acknowledged'
         assert b.obj('pending')['toMe']==1
         guess = b.send('reply',q,'三天','--basis','推测')
+        assert a.obj('replies','--needs-check')['items'][0]['answerId']==guess
+        assert not c.obj('replies')['items']
+        assert not b.obj('replies')['items']
         assert '推测不进' in a.cli('fact','退款期限','--from',guess,code=1)
         answer = b.send('reply',q,'七天','--basis','本人确认')
+        digest=a.obj('replies')
+        assert (digest['total'],digest['needsCheck'],digest['items'][0]['answerCount'])==(1,0,2)
+        assert digest['items'][0]['canRecord'] and digest['items'][0]['answerId']==answer
+        assert not a.obj('replies','--needs-check')['items']
+        assert '第 2 版' in a.cli('replies')
+        assert '七天' in a.cli('inbox')
         history = a.obj('thread',answer)
         assert [r['id'] for r in history['answers']]==[guess,answer]
         assert history['root']['id']==q

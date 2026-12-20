@@ -17,13 +17,23 @@ pub fn latest(ctx:&Context)->Outcome{
     Ok(obj!("batches":old.str().split(SEP).skip(1).map(str::trim).filter(|s|!s.is_empty()).take(2).map(V::from).collect::<Vec<_>>()))
 }
 pub fn source(ctx:&Context,id:&str)->Outcome {
-    if same(ctx).is_ok(){
-        if let Ok(old)=local::json(&ctx.tree.file(NOTICES)) {
-            if let Some(m)=old.list().iter().find(|i|i.s("id")==id){return Ok(m.clone());}
-            if let Some(m)=old.list().iter().find(|i|i.s("type")=="answer"&&i.get("replyTo").s("id")==id){return Ok(m.clone());}
+    let mut cached = None;
+    if same(ctx).is_ok() {
+        if let Ok(old) = local::json(&ctx.tree.file(NOTICES)) {
+            if let Some(m) = old.list().iter().find(|i| i.s("id") == id) { return Ok(m.clone()); }
+            cached = old.list().iter().find(|i| i.s("type")=="answer" && i.get("replyTo").s("id")==id).cloned();
         }
     }
-    ctx.request("notice",obj!("repoId":&ctx.repo,"id":id),8000)
+    match ctx.request("notice",obj!("repoId":&ctx.repo,"id":id),8000) {
+        Err(e) if e.status == 0 => {
+            if let Some(item) = cached {
+                eprintln!("离线：使用本机收到的回答，无法核实是否有更新的更正。");
+                return Ok(item);
+            }
+            Err(e)
+        },
+        other => other,
+    }
 }
 
 pub fn remember(ctx:&Context,batch:&V)->Outcome {

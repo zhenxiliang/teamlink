@@ -95,6 +95,7 @@ export function createRoutes(engine: Engine) {
     notice: ({ member, query }) => engine.lookup(member, str(query.get('repoId'), 'repoId'), str(query.get('id'), 'id')),
 
     pending: ({ member, query }) => inspect(engine, member.id, str(query.get('repoId'), 'repoId'), 'pending', query),
+    replies: ({ member, query }) => inspect(engine, member.id, str(query.get('repoId'), 'repoId'), 'replies', query),
     thread: ({ member, query }) => inspect(engine, member.id, str(query.get('repoId'), 'repoId'), 'thread', query),
 
     inbox: ({ member, query, basisHints }) => engine.inbox(member, str(query.get('repoId'), 'repoId'), ['1', 'true'].includes(query.get('all') ?? ''), basisHints),

@@ -10,5 +10,6 @@
   "install": "teamlink install [codex|claude]",
   "inbox": "teamlink inbox [--all]",
   "pending": "teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]",
+  "replies": "teamlink replies [--needs-check] [--limit N] [--page N] [--json]",
   "thread": "teamlink thread <通知号> [--json]"
 }

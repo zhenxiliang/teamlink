@@ -27,16 +27,20 @@ function context(cwd: string): Ctx {
 }
 
 /**
- * fact --from 的那条消息：先在本机存档（.team/notices.json）里找，沙箱里也能用；找不到再问服务器
- * （别的 worktree、别的电脑上收到的，存档滚掉了的，以及自己发的）。
+ * 回答号锁定原文；提问号指向最新回答。不能用本机碰巧收到的旧回答遮住新更正。
+ * 断网时允许读本机历史；拒绝授权或服务器否认记录时不能回落到历史。
  */
 async function sourceOf(root: string, cfg: RepoConfig, identity: Identity, id: string): Promise<NoticeItem> {
   const local = findItem(root, id);
-  if (local) return local;
+  if (local?.id === id) return local;
   const manual = '把事实内容直接写在主题后面，再加 --basis 本人确认 或 查证过';
   try {
     return await call(cfg.server, identity, 'notice', { repoId: cfg.repoId, id }, 8000);
   } catch (e) {
+    if (local && e instanceof NetworkError) {
+      process.stderr.write('离线：使用本机收到的回答，无法核实是否有更新的更正。\n');
+      return local;
+    }
     if (e instanceof NetworkError) throw new Error(`本机存档（${NOTICES_FILE}）里没有 ${id}，又连不上服务器（在 AI 工具的沙箱里这很正常）：${manual}`);
     if (e instanceof ClientError && e.status === 404 && e.message.includes('没有这个接口')) throw new Error(`服务器还不支持按通知号查（请管理员升级服务器）：${manual}`);
     throw e;
@@ -44,7 +48,7 @@ async function sourceOf(root: string, cfg: RepoConfig, identity: Identity, id: s
 }
 
 export async function runMessage(
-  cmd: 'notify' | 'ask' | 'reply' | 'fact' | 'facts' | 'inbox' | 'pending' | 'thread',
+  cmd: 'notify' | 'ask' | 'reply' | 'fact' | 'facts' | 'inbox' | 'pending' | 'replies' | 'thread',
   rest: string[], cwd: string, out: (s: string) => void, flushed: () => Promise<void>,
 ): Promise<number> {
   // Node handles the platform's argument grammar. Rattle owns the command
@@ -79,10 +83,10 @@ export async function runMessage(
         return { exact, lines: facts.map(factLine) };
       }
       const { root, cfg, identity } = current ??= context(cwd);
-      if (effect === 'inspect' && (cmd === 'pending' || cmd === 'thread') && value.kind === cmd) {
+      if (effect === 'inspect' && (cmd === 'pending' || cmd === 'replies' || cmd === 'thread') && value.kind === cmd) {
         const repoId = cfg.repoId;
         try {
-          return cmd === 'pending'
+          return cmd !== 'thread'
             ? await call(cfg.server, identity, cmd, { repoId, direction: value.direction, page: value.page, limit: value.limit }, 8000)
             : await call(cfg.server, identity, cmd, { repoId, id: value.id }, 8000);
         } catch (e) {

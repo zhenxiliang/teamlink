@@ -187,6 +187,22 @@ try {
   assert.match(await hook(a,'session-start',{},'claude'),/新增别名/);
   assert.equal(await hook(a,'session-end',{},'claude'),'');
   console.log('PASS native ask --wait, post-output ACK, both session lifecycles');
+  // A locally archived reply is not necessarily the latest on the server.
+  assert.ok(read(join(a.root,'.team/notices.json')).some(i=>i.id===r));
+  const amended=idOf(await b.cli(['reply',q,'500','--basis','checked','--track']));
+  const stored=title=>readFileSync(join(a.root,'docs/team-facts/'+title+'.md'),'utf8');
+  await a.cli(['fact','最新额度','--from',q]);
+  assert.match(stored('最新额度'),/\n\n500\n\n/);
+  await a.cli(['fact','第一版额度','--from',r]);
+  assert.match(stored('第一版额度'),/\n\n200\n\n/);
+  assert.match(await a.cli(['inbox']),new RegExp(amended));
+  const unfinished=idOf(await b.cli(['reply',q,'仍需核实','--basis','guess','--track']));
+  const digest=JSON.parse(await a.cli(['replies','--needs-check','--json']));
+  assert.equal(digest.needsCheck,1);
+  assert.deepEqual(digest.items.map(i=>[i.answerId,i.answerCount,i.canRecord]),[[unfinished,4,false]]);
+  assert.match(await a.cli(['fact','最新额度','--from',q],{code:1}),/推测不进/);
+  assert.match(stored('最新额度'),/\n\n500\n\n/);
+  console.log('PASS source freshness over archived answers, exact-version pin, no ACK on review, reject stale fallback');
   const hooksFile=join(a.root,'.codex/hooks.json'), agents=join(a.root,'AGENTS.md');
   mkdirSync(join(a.root,'.codex'));
   const third={matcher:'custom',hooks:[{command:'echo external',type:'command'}]};

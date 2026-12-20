@@ -101,7 +101,7 @@ impl Auth {
             "send"=>dispatch::send(dir,member,&body),
             "takeAnswers"=>pickup::answers(member,&body,hints),
             "notice"|"inbox"=>pickup::read(endpoint,member,&query(params)?,hints),
-            "pending"|"thread"=>dispatch::inspect(endpoint,member,&query(params)?),
+            "pending"|"replies"|"thread"=>dispatch::inspect(endpoint,member,&query(params)?),
             _=>Err(fail(404,"没有这个接口")),
         }
     }

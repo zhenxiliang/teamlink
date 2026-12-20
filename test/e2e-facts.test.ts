@@ -147,3 +147,24 @@ test('stats：服务器上运行，按仓库列出提问、回答率、依据、
   assert.notEqual(bad.code, 0);
   assert.match(bad.err, /--days 要是 1 到 365 之间的整数/);
 });
+
+test('用提问号记事实时先查服务器的最新更正；指定回答号仍锁定原文，不吞掉还未交给 hook 的回答', async () => {
+  fresh();
+  const {alice,bob}=devs;
+  await as(alice,'ask','bob','审核周期多久？');
+  const q=latestNotice().id;
+  await as(bob,'reply',q,'七天','--basis','查证过');
+  const first=latestNotice().id;
+  await postTool(alice,'cache');
+  await postTool(alice,'cache');
+  await as(bob,'reply',q,'九天','--basis','本人确认');
+  const correction=latestNotice().id;
+  await as(alice,'fact','当前审核周期','--from',q);
+  assert.match(readFileSync(factFile(alice.dir,'当前审核周期'),'utf8'),/\n\n九天\n\n- 依据：本人确认/);
+  await as(alice,'fact','此前审核周期','--from',first);
+  assert.match(readFileSync(factFile(alice.dir,'此前审核周期'),'utf8'),/\n\n七天\n/);
+  assert.match(await as(alice,'inbox'),new RegExp(correction));
+  await as(bob,'reply',q,'还要核实','--basis','推测');
+  assert.match(await fails(alice,'fact','当前审核周期','--from',q),/推测不进/);
+  assert.match(readFileSync(factFile(alice.dir,'当前审核周期'),'utf8'),/\n\n九天\n/);
+});
