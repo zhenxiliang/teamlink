@@ -1,79 +1,86 @@
 //! Version 2 envelope. Do not forward credentials to redirected origins.
 //! Network failure (0), unacceptable receipt (-1) and a server refusal are distinct.
-use crate::{assets,fail,local::{sha,uuid,Text},platform::{call,now},value,Outcome,V};
+use crate::{assets, fail, local::{sha, uuid, Text}, platform::{call, now}, value, Outcome, V};
 
-pub fn signed_text(method:&str,path:&str,at:&str,raw:&str)->Text {
-    Ok(format!("{method}\n{path}\n{at}\n{}",sha(raw)?))
+pub fn signed_text(method: &str, path: &str, at: &str, raw: &str) -> Text {
+    Ok(format!("{method}\n{path}\n{at}\n{}", sha(raw)?))
 }
 
-fn param(s:&str)->String {
-    let mut out=String::new();
-    for b in s.bytes(){
-        if b.is_ascii_alphanumeric()||matches!(b,b'-'|b'.'|b'_'|b'~') {out.push(b as char);}
-        else {out.push_str(&format!("%{b:02X}"));}
+fn param(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else { out.push_str(&format!("%{b:02X}")); }
     }
     out
 }
-fn text(x:&V)->bool {!x.str().trim().is_empty()}
-fn strings(x:&V)->bool {x.is_list()&&x.list().iter().all(text)}
-fn batch(d:&V)->bool {
-    strings(d.get("ids")) && d.get("text").is_text() && (d.a("ids").is_empty()||text(d.get("text")))
+
+fn text(x: &V) -> bool { !x.str().trim().is_empty() }
+
+fn strings(x: &V) -> bool { x.is_list() && x.list().iter().all(text) }
+
+fn batch(d: &V) -> bool {
+    strings(d.get("ids")) && d.get("text").is_text() && (d.a("ids").is_empty() || text(d.get("text")))
 }
-fn valid(name:&str,d:&V)->bool {
+
+fn valid(name: &str, d: &V) -> bool {
     match name {
-        "join"=>text(d.get("memberId"))&&text(d.get("deviceId")),
-        "whoami"=>text(d.get("member").get("id"))&&text(d.get("member").get("name")),
-        "send"=>text(d.get("id"))&&strings(d.get("recipients"))&&d.get("presence").is_list()&&
-            d.a("presence").iter().all(|p|text(p.get("name"))&&matches!(p.get("online"),V::Bool(_))&&
-            p.has("lastSeenAt")&&(p.get("lastSeenAt").nil()||p.get("lastSeenAt").is_text())),
-        "start"|"activity"|"stopCheck"=>batch(d)&&matches!(d.get("hasMessages"),V::Bool(_))&&
-            d.b("hasMessages")!=d.a("ids").is_empty()&&d.get("messagesText").is_text()&&
-            strings(d.get("types"))&&d.a("types").len()==d.a("ids").len(),
-        "takeAnswers"=>batch(d)&&matches!(d.get("online"),V::Bool(_)),
-        "acks"|"end"=>d.b("ok"),
-        "repos"=>d.is_list(),
-        _=>d.is_map(),
+        "join" => text(d.get("memberId")) && text(d.get("deviceId")),
+        "whoami" => text(d.get("member").get("id")) && text(d.get("member").get("name")),
+        "send" => text(d.get("id")) && strings(d.get("recipients")) && d.get("presence").is_list() &&
+            d.a("presence").iter().all(|p| text(p.get("name")) && matches!(p.get("online"), V::Bool(_)) &&
+            p.has("lastSeenAt") && (p.get("lastSeenAt").nil() || p.get("lastSeenAt").is_text())),
+        "start" | "activity" | "stopCheck" => batch(d) && matches!(d.get("hasMessages"), V::Bool(_)) &&
+            d.b("hasMessages") != d.a("ids").is_empty() && d.get("messagesText").is_text() &&
+            strings(d.get("types")) && d.a("types").len() == d.a("ids").len(),
+        "takeAnswers" => batch(d) && matches!(d.get("online"), V::Bool(_)),
+        "acks" | "end" => d.b("ok"),
+        "repos" => d.is_list(),
+        _ => d.is_map(),
     }
 }
 
-pub fn request(server:&str,identity:&V,name:&str,mut data:V,timeout:i64)->Outcome {
-    let &(_,method,route)=assets::ROUTES.iter().find(|(k,_,_)|*k==name).ok_or_else(||fail(500,"没有这个接口"))?;
-    let mut path=route.to_string();
-    if !identity.nil(){
-        if data.nil(){data=obj!();}
-        data.set("nonce",uuid()?);
+pub fn request(server: &str, identity: &V, name: &str, mut data: V, timeout: i64) -> Outcome {
+    let &(_, method, route) = assets::ROUTES.iter().find(|(k, _, _)| *k == name).ok_or_else(|| fail(500, "没有这个接口"))?;
+    let mut path = route.to_string();
+    if !identity.nil() {
+        if data.nil() { data = obj!(); }
+        data.set("nonce", uuid()?);
     }
-    let mut raw=String::new();
-    if method=="GET" {
-        for (key,value) in data.pairs(){
-            path.push(if path.len()==route.len(){'?'}else{'&'});
-            path.push_str(&param(key));path.push('=');path.push_str(&param(value.str()));
+    let mut raw = String::new();
+    if method == "GET" {
+        for (key, value) in data.pairs() {
+            path.push(if path.len() == route.len() { '?' } else { '&' });
+            path.push_str(&param(key)); path.push('='); path.push_str(&param(value.str()));
         }
-    }else{raw=data.encode();}
-    let mut headers=obj!("x-teamlink-protocol":"2","x-teamlink-features":"1","content-type":"application/json");
-    if !identity.nil(){
-        let device=identity.s("deviceId");
-        if device.is_empty()||device.len()>200||!device.bytes().all(|c|c.is_ascii_graphic()) {return Err(fail(401,"无效的设备标识"));}
-        let at=now().to_string();
-        let text=signed_text(method,&path,&at,&raw)?;
-        let sig=call("sign",obj!("key":identity.get("privateKey"),"text":text))?;
-        headers.set("x-tl-device",device);
-        headers.set("x-tl-ts",at);
-        headers.set("x-tl-sig",sig);
+    } else { raw = data.encode(); }
+    let mut headers = obj!("x-teamlink-protocol": "2", "x-teamlink-features": "1", "content-type": "application/json");
+    if !identity.nil() {
+        let device = identity.s("deviceId");
+        if device.is_empty() || device.len() > 200 || !device.bytes().all(|c| c.is_ascii_graphic()) {
+            return Err(fail(401, "无效的设备标识"));
+        }
+        let at = now().to_string();
+        let text = signed_text(method, &path, &at, &raw)?;
+        let sig = call("sign", obj!("key": identity.get("privateKey"), "text": text))?;
+        headers.set("x-tl-device", device);
+        headers.set("x-tl-ts", at);
+        headers.set("x-tl-sig", sig);
     }
-    let res=call("request",obj!("server":server,"path":path,"method":method,"headers":headers,"body":raw,"timeout":timeout))
-        .map_err(|e|if e.status==502 {fail(-1,e.message)} else {e})?;
-    let status=res.n("status") as i32;
-    if res.s("protocol").parse::<i32>().unwrap_or(0)<2 {
-        return Err(fail(426,"对端没有返回 TeamLink 协议 2，请检查地址或升级服务器"));
+    let res = call("request", obj!("server": server, "path": path, "method": method, "headers": headers, "body": raw, "timeout": timeout))
+        .map_err(|e| if e.status == 502 { fail(-1, e.message) } else { e })?;
+    let status = res.n("status") as i32;
+    if res.s("protocol").parse::<i32>().unwrap_or(0) < 2 {
+        return Err(fail(426, "对端没有返回 TeamLink 协议 2，请检查地址或升级服务器"));
     }
-    let parsed=value::external(res.s("text"));
-    if !(200..300).contains(&status){
-        let msg=parsed.as_ref().map(|v|v.s("error")).unwrap_or("");
-        return Err(fail(status,if msg.is_empty(){format!("HTTP {status}")}else{crate::render::flat(msg)}));
+    let parsed = value::external(res.s("text"));
+    if !(200..300).contains(&status) {
+        let msg = parsed.as_ref().map(|v| v.s("error")).unwrap_or("");
+        return Err(fail(status, if msg.is_empty() { format!("HTTP {status}") } else { crate::render::flat(msg) }));
     }
     match parsed {
-        Some(d) if valid(name,&d)=>Ok(d),
-        _=>Err(fail(-1,"服务器返回的回执不完整，无法确认结果")),
+        Some(d) if valid(name, &d) => Ok(d),
+        _ => Err(fail(-1, "服务器返回的回执不完整，无法确认结果")),
     }
 }

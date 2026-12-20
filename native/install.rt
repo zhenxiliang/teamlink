@@ -1,159 +1,178 @@
 //! Only invoked by explicit setup/install. Plan all edits before writing.
 //! Preserve unrelated hooks, group order, trust positions and user prose.
-use crate::{args,assets,fail,local::{self,Text,Tree},platform::{call,line},value,Outcome,V};
+use crate::{args, assets, fail, local::{self, Text, Tree}, platform::{call, line}, value, Outcome, V};
 
-const START:&str="<!-- teamlink:start -->";
-const END:&str="<!-- teamlink:end -->";
-const TAG:&str="# TeamLink native launcher v1";
-fn quote(path:&str)->String{format!("'{}'",path.replace('\'',"'\\''"))}
-fn ours(item:&V)->bool{
-    let cmd=item.s("command");
-    let Some((exe,tail))=cmd.split_once(" hook ")else{return false;};
-    let program=exe.trim_end_matches(|c|matches!(c,'\''|'"'));
-    (program=="teamlink"||program.ends_with("/teamlink")||program.ends_with("/teamlink.js"))&&
-        matches!(tail.split_whitespace().next(),Some("session-start"|"prompt"|"pre-tool"|"post-tool"|"stop"|"session-end"))
-}
-pub fn installed(tree:&Tree,tool:&str)->bool{
-    let file=tree.file(name(tool));
-    let cfg=local::json(&file).unwrap_or(V::Null);
-    cfg.get("hooks").pairs().iter().any(|(_,groups)|groups.list().iter().any(|g|g.a("hooks").iter().any(ours)))
-}
-fn name(tool:&str)->&'static str{
-    if tool=="codex"{".codex/hooks.json"}else{".claude/settings.local.json"}
-}
-fn entry(rule:&V,tool:&str,launcher:&str)->V {
-    obj!("type":"command","command":format!("{} hook {} --tool {tool}",quote(launcher),rule.s("arg")),"timeout":rule.n("timeout"))
-}
-fn adjust(group:&mut V,rule:&V) {
-    if rule.has("matcher"){group.set("matcher",rule.get("matcher"));}
-    else if let V::Map(fields)=group{fields.retain(|(k,_)|k!="matcher");}
+const START: &str = "<!-- teamlink:start -->";
+const END: &str = "<!-- teamlink:end -->";
+const TAG: &str = "# TeamLink native launcher v1";
+fn quote(path: &str) -> String { format!("'{}'", path.replace('\'', "'\\''")) }
+
+fn ours(item: &V) -> bool {
+    let cmd = item.s("command");
+    let Some((exe, tail)) = cmd.split_once(" hook ")else { return false; };
+    let program = exe.trim_end_matches(|c| matches!(c, '\'' | '"'));
+    (program == "teamlink" || program.ends_with("/teamlink") || program.ends_with("/teamlink.js")) &&
+        matches!(tail.split_whitespace().next(), Some("session-start" | "prompt" | "pre-tool" | "post-tool" | "stop" | "session-end"))
 }
 
-fn merge(mut cfg:V,tool:&str,launcher:&str)->Outcome{
-    if !cfg.is_map()||(cfg.has("hooks")&&!cfg.get("hooks").is_map()){return Err(fail(400,"hook 配置不是 JSON 对象，未改动"));}
-    let spec=value::external(assets::HOOKS).ok_or_else(||fail(500,"缺少内置的事件表"))?;
-    let wanted=spec.a(tool);
-    let mut events=cfg.get("hooks").pairs().to_vec();
-    for rule in wanted {
-        if !events.iter().any(|(e,_)|e==rule.s("event")){events.push((rule.s("event").to_string(),V::List(vec![])));}
+pub fn installed(tree: &Tree, tool: &str) -> bool {
+    let file = tree.file(name(tool));
+    let cfg = local::json(&file).unwrap_or(V::Null);
+    cfg.get("hooks").pairs().iter().any(|(_, groups)| groups.list().iter().any(|g| g.a("hooks").iter().any(ours)))
+}
+
+fn name(tool: &str) -> &'static str {
+    if tool == "codex" { ".codex/hooks.json" } else { ".claude/settings.local.json" }
+}
+
+fn entry(rule: &V, tool: &str, launcher: &str) -> V {
+    obj!("type": "command", "command": format!("{} hook {} --tool {tool}", quote(launcher), rule.s("arg")), "timeout": rule.n("timeout"))
+}
+
+fn adjust(group: &mut V, rule: &V) {
+    if rule.has("matcher") { group.set("matcher", rule.get("matcher")); }
+    else if let V::Map(fields) = group { fields.retain(|(k, _)| k != "matcher"); }
+}
+
+fn merge(mut cfg: V, tool: &str, launcher: &str) -> Outcome {
+    if !cfg.is_map() || (cfg.has("hooks") && !cfg.get("hooks").is_map()) {
+        return Err(fail(400, "hook 配置不是 JSON 对象，未改动"));
     }
-    let mut result=obj!();
-    for (event,groups) in events{
-        let want=wanted.iter().find(|r|r.s("event")==event);
-        if !groups.is_list(){
-            if want.is_some(){return Err(fail(400,format!("{event} 不是数组，未覆盖配置")));}
-            result.set(&event,groups);continue;
+    let spec = value::external(assets::HOOKS).ok_or_else(|| fail(500, "缺少内置的事件表"))?;
+    let wanted = spec.a(tool);
+    let mut events = cfg.get("hooks").pairs().to_vec();
+    for rule in wanted {
+        if !events.iter().any(|(e, _)| e == rule.s("event")) {
+            events.push((rule.s("event").to_string(), V::List(vec![])));
         }
-        let mut placed=false;
-        let mut next=Vec::new();
-        let mut touched=false;
-        for group in groups.list(){
-            if !group.a("hooks").iter().any(ours){next.push(group.clone());continue;}
-            touched=true;
-            let mut keep=Vec::new();
-            for item in group.a("hooks"){
-                if !ours(item){keep.push(item.clone());}
-                else if let Some(rule)=want{
-                    if !placed{keep.push(entry(rule,tool,launcher));placed=true;}
+    }
+    let mut result = obj!();
+    for (event, groups) in events {
+        let want = wanted.iter().find(|r| r.s("event") == event);
+        if !groups.is_list() {
+            if want.is_some() { return Err(fail(400, format!("{event} 不是数组，未覆盖配置"))); }
+            result.set(&event, groups); continue;
+        }
+        let mut placed = false;
+        let mut next = Vec::new();
+        let mut touched = false;
+        for group in groups.list() {
+            if !group.a("hooks").iter().any(ours) { next.push(group.clone()); continue; }
+            touched = true;
+            let mut keep = Vec::new();
+            for item in group.a("hooks") {
+                if !ours(item) { keep.push(item.clone()); }
+                else if let Some(rule) = want {
+                    if !placed { keep.push(entry(rule, tool, launcher)); placed = true; }
                 }
             }
-            if keep.is_empty(){continue;}
-            let mut copy=group.clone();
-            copy.set("hooks",keep);
-            if group.a("hooks").iter().all(ours){
-                if let Some(rule)=want{adjust(&mut copy,rule);}
+            if keep.is_empty() { continue; }
+            let mut copy = group.clone();
+            copy.set("hooks", keep);
+            if group.a("hooks").iter().all(ours) {
+                if let Some(rule) = want { adjust(&mut copy, rule); }
             }
             next.push(copy);
         }
-        if let Some(rule)=want {
-            if !placed{
-                let mut group=obj!("hooks":vec![entry(rule,tool,launcher)]);
-                adjust(&mut group,rule);
+        if let Some(rule) = want {
+            if !placed {
+                let mut group = obj!("hooks": vec![entry(rule, tool, launcher)]);
+                adjust(&mut group, rule);
                 next.push(group);
             }
         }
-        if !next.is_empty()||!touched{result.set(&event,next);}
+        if !next.is_empty() || !touched { result.set(&event, next); }
     }
-    cfg.set("hooks",result);
+    cfg.set("hooks", result);
     Ok(cfg)
 }
 
-fn section(text:&str,block:&str)->Text{
-    let mut start=None;
-    let mut end=None;
-    let mut at=0;
-    for row in text.split_inclusive('\n'){
-        match row.trim(){
-            START if start.is_none()&&end.is_none()=>start=Some(at),
-            END if start.is_some()&&end.is_none()=>end=Some(at+row.trim_end_matches(|c|c=='\r'||c=='\n').len()),
-            START|END=>return Err(fail(400,"teamlink 标记重复或顺序错误，原文未改动")),
-            _=>{}
+fn section(text: &str, block: &str) -> Text {
+    let mut start = None;
+    let mut end = None;
+    let mut at = 0;
+    for row in text.split_inclusive('\n') {
+        match row.trim() {
+            START if start.is_none() && end.is_none() => start = Some(at),
+            END if start.is_some() && end.is_none() => end = Some(at + row.trim_end_matches(|c| c == '\r' || c == '\n').len()),
+            START|END => return Err(fail(400, "teamlink 标记重复或顺序错误，原文未改动")),
+            _ => {}
         }
-        at+=row.len();
+        at += row.len();
     }
-    match (start,end){
-        (Some(a),Some(b))=>Ok(format!("{}{block}{}",&text[..a],&text[b..])),
-        (None,None)=>{
-            let space=if text.is_empty(){""}else if text.ends_with('\n'){"\n"}else{"\n\n"};
+    match (start, end) {
+        (Some(a), Some(b)) => Ok(format!("{}{block}{}", &text[..a], &text[b..])),
+        (None, None) => {
+            let space = if text.is_empty() { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
             Ok(format!("{text}{space}{block}\n"))
         }
-        _=>Err(fail(400,format!("teamlink 段落没有结束标记 {END}，原文未改动"))),
+        _ => Err(fail(400, format!("teamlink 段落没有结束标记 {END}，原文未改动"))),
     }
 }
 
-fn plan(tree:&Tree,tools:&[&str],launcher:&str)->Outcome {
-    let path=tree.file("AGENTS.md");
-    let old=local::read(&path)?;
-    let updated=section(old.str(),assets::COLLABORATION.trim_end())?;
-    let mut files=Vec::new();
-    if updated!=old.str(){
-        files.push(obj!("path":&path,"before":old,"after":&updated,"mode":420));
+fn plan(tree: &Tree, tools: &[&str], launcher: &str) -> Outcome {
+    let path = tree.file("AGENTS.md");
+    let old = local::read(&path)?;
+    let updated = section(old.str(), assets::COLLABORATION.trim_end())?;
+    let mut files = Vec::new();
+    if updated != old.str() {
+        files.push(obj!("path": &path, "before": old, "after": &updated, "mode": 420));
     }
-    if updated.find(END).unwrap_or(0)+END.len()>32768{line("注意：AGENTS.md 中的协作说明在 32 KiB 之后，建议移到前面。")?;}
-    if tools.contains(&"claude"){
-        let other=tree.file("CLAUDE.md");
-        if !call("sameFile",obj!("path":&path,"other":&other))?.yes(){
-            let old=local::read(&other)?;
-            if !old.str().contains("@AGENTS.md"){
-                let text=section(old.str(),&format!("{START}\n@AGENTS.md\n{END}"))?;
-                files.push(obj!("path":other,"before":old,"after":text,"mode":420));
+    if updated.find(END).unwrap_or(0) + END.len() > 32768 {
+        line("注意：AGENTS.md 中的协作说明在 32 KiB 之后，建议移到前面。")?;
+    }
+    if tools.contains(&"claude") {
+        let other = tree.file("CLAUDE.md");
+        if !call("sameFile", obj!("path": &path, "other": &other))?.yes() {
+            let old = local::read(&other)?;
+            if !old.str().contains("@AGENTS.md") {
+                let text = section(old.str(), &format!("{START}\n@AGENTS.md\n{END}"))?;
+                files.push(obj!("path": other, "before": old, "after": text, "mode": 420));
             }
         }
     }
-    for tool in tools{
-        let path=tree.file(name(tool));
-        let cur=local::read(&path)?;
-        let cfg=if cur.nil(){obj!()}else{value::external(cur.str()).ok_or_else(||fail(400,format!("{path} 不是合法的 JSON，未改动")))?};
-        let next=merge(cfg.clone(),tool,launcher)?;
-        if next.encode()!=cfg.encode(){
-            files.push(obj!("path":path,"before":cur,"after":local::pretty_text(&next),"mode":384,"tool":*tool));
+    for tool in tools {
+        let path = tree.file(name(tool));
+        let cur = local::read(&path)?;
+        let cfg = if cur.nil() { obj!() } else { value::external(cur.str()).ok_or_else(|| fail(400, format!("{path} 不是合法的 JSON，未改动")))? };
+        let next = merge(cfg.clone(), tool, launcher)?;
+        if next.encode() != cfg.encode() {
+            files.push(obj!("path": path, "before": cur, "after": local::pretty_text(&next), "mode": 384, "tool": *tool));
         }
     }
-    let exe=call("executable",V::Null)?;
-    if launcher!=exe.str(){
-        let old=local::read(launcher)?;
-        if !old.nil()&&!old.str().starts_with(&format!("#!/bin/sh\n{TAG}\n")){
-            return Err(fail(409,format!("已有其他启动脚本，未覆盖：{launcher}。请使用独立的 TEAMLINK_HOME，或先备份并移走原启动脚本。")));
+    let exe = call("executable", V::Null)?;
+    if launcher != exe.str() {
+        let old = local::read(launcher)?;
+        if !old.nil() && !old.str().starts_with(&format!("#!/bin/sh\n{TAG}\n")) {
+            return Err(fail(409, format!("已有其他启动脚本，未覆盖：{launcher}。请使用独立的 TEAMLINK_HOME，或先备份并移走原启动脚本。")));
         }
-        let script=format!("#!/bin/sh\n{TAG}\nif [ -z \"$TEAMLINK_HOME\" ]; then export TEAMLINK_HOME={}; fi\nexec {} \"$@\"\n",quote(&local::home()?),quote(exe.str()));
-        if old.str()!=script{files.push(obj!("path":launcher,"before":old,"after":script,"mode":493));}
+        let script = format!("#!/bin/sh\n{TAG}\nif [ -z \"$TEAMLINK_HOME\" ]; then export TEAMLINK_HOME={}; fi\nexec {} \"$@\"\n", quote(&local::home()?), quote(exe.str()));
+        if old.str() != script {
+            files.push(obj!("path": launcher, "before": old, "after": script, "mode": 493));
+        }
     }
     Ok(V::List(files))
 }
 
-fn commit(edits:&[V])->Outcome{
-    for (index,e) in edits.iter().enumerate(){
-        let path=e.s("path");
-        let result=local::read(path).and_then(|old|{
-            if old.encode()!=e.get("before").encode(){return Err(fail(409,format!("安装中途文件已变化：{path}")));}
-            call("write",obj!("path":path,"text":e.get("after"),"mode":e.n("mode")))
+fn commit(edits: &[V]) -> Outcome {
+    for (index, e) in edits.iter().enumerate() {
+        let path = e.s("path");
+        let result = local::read(path).and_then(|old| {
+            if old.encode() != e.get("before").encode() {
+                return Err(fail(409, format!("安装中途文件已变化：{path}")));
+            }
+            call("write", obj!("path": path, "text": e.get("after"), "mode": e.n("mode")))
         });
-        if let Err(error)=result{
-            for prev in edits[..index].iter().rev(){
-                let p=prev.s("path");
-                if local::read(p)?.str()!=prev.s("after"){return Err(fail(409,format!("安装未完成，文件已被修改：{p}。请检查改动。")));}
-                if prev.get("before").nil(){local::remove(p)?;}
-                else{call("write",obj!("path":p,"text":prev.get("before"),"mode":prev.n("mode")))?;}
+        if let Err(error) = result {
+            for prev in edits[..index].iter().rev() {
+                let p = prev.s("path");
+                if local::read(p)?.str() != prev.s("after") {
+                    return Err(fail(409, format!("安装未完成，文件已被修改：{p}。请检查改动。")));
+                }
+                if prev.get("before").nil() { local::remove(p)?; }
+                else {
+                    call("write", obj!("path": p, "text": prev.get("before"), "mode": prev.n("mode")))?;
+                }
             }
             return Err(error);
         }
@@ -161,35 +180,42 @@ fn commit(edits:&[V])->Outcome{
     Ok(V::Null)
 }
 
-pub fn install(tree:&Tree,opts:&V,setup:bool)->Outcome{
-    let mut tools=Vec::new();
-    for tool in ["codex","claude"]{
-        if opts.b(tool)||opts.a("pos").iter().any(|s|s.str()==tool)||(setup&&installed(tree,tool)){tools.push(tool);}
+pub fn install(tree: &Tree, opts: &V, setup: bool) -> Outcome {
+    let mut tools = Vec::new();
+    for tool in ["codex", "claude"] {
+        if opts.b(tool) || opts.a("pos").iter().any(|s| s.str() == tool) || (setup && installed(tree, tool)) {
+            tools.push(tool);
+        }
     }
-    if tools.is_empty(){tools.push("codex");if !setup{tools.push("claude");}}
-    let home=local::home()?;
-    let launcher=format!("{home}/bin/teamlink");
-    local::locked(&format!("{home}/.install.lock"),500,||{
-        let edits=plan(tree,&tools,&launcher)?;
-        let mut exclude=vec![".team/"];
-        for tool in &tools{
-            let path=name(tool);
-            if local::git(&tree.root,&["ls-files","--error-unmatch",path])?.nil(){exclude.push(path);}
-            else{line(&format!("注意：{path} 已由 Git 跟踪，不要提交本机路径。"))?;}
+    if tools.is_empty() { tools.push("codex"); if !setup { tools.push("claude"); } }
+    let home = local::home()?;
+    let launcher = format!("{home}/bin/teamlink");
+    local::locked(&format!("{home}/.install.lock"), 500, || {
+        let edits = plan(tree, &tools, &launcher)?;
+        let mut exclude = vec![".team/"];
+        for tool in &tools {
+            let path = name(tool);
+            if local::git(&tree.root, &["ls-files", "--error-unmatch", path])?.nil() {
+                exclude.push(path);
+            } else { line(&format!("注意：{path} 已由 Git 跟踪，不要提交本机路径。"))?; }
         }
         commit(edits.list())?;
         tree.exclude(&exclude)?;
         for tool in &tools {
-            let changed=edits.list().iter().any(|e|e.s("tool")==*tool);
-            line(&format!("{tool}：{} {}。",if changed{"已写入"}else{"已是最新，未更改"},name(tool)))?;
-            if *tool=="codex"&&changed{line("在 Codex 的 /hooks 中检查并信任这 5 条 TeamLink 事件后才会自动收发。")?;}
+            let changed = edits.list().iter().any(|e| e.s("tool") == *tool);
+            line(&format!("{tool}：{} {}。", if changed { "已写入" } else { "已是最新，未更改" }, name(tool)))?;
+            if *tool == "codex" && changed {
+                line("在 Codex 的 /hooks 中检查并信任这 5 条 TeamLink 事件后才会自动收发。")?;
+            }
         }
         line(&format!("启动程序：{launcher}。请保留原生程序所在目录；移动后重新运行 install。"))
     })
 }
 
-pub fn run(rest:&[String])->Outcome{
-    let opts=args::parse("install",rest,&["codex","claude"],&[],&[],2)?;
-    if opts.a("pos").iter().any(|p|!matches!(p.str(),"claude"|"codex")){return Err(args::bad("install"));}
-    install(&Tree::find("")?,&opts,false)
+pub fn run(rest: &[String]) -> Outcome {
+    let opts = args::parse("install", rest, &["codex", "claude"], &[], &[], 2)?;
+    if opts.a("pos").iter().any(|p| !matches!(p.str(), "claude" | "codex")) {
+        return Err(args::bad("install"));
+    }
+    install(&Tree::find("")?, &opts, false)
 }

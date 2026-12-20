@@ -46,28 +46,28 @@ fn run(args: &[String]) -> Outcome {
     match args.first().map(String::as_str).unwrap_or("") {
         "--self-check" => {
             let answer = platform::call("selfCheck", V::Null)?;
-            if answer.s("sqlite").is_empty() || !answer.b("signature") || platform::now()<=0 ||
+            if answer.s("sqlite").is_empty() || !answer.b("signature") || platform::now() <= 0 ||
                !assets::SCHEMA.contains("notices") || value::external("{ \"ok\": true }").is_none() ||
                value::external("{\"a\":1,\"a\":2}").is_some() || value::external("01").is_some() {
                 return Err(fail(500, "本机系统接口校验失败"));
             }
-            platform::line(&format!("{VERSION} · SQLite {} · CryptoKit OK",answer.s("sqlite")))
+            platform::line(&format!("{VERSION} · SQLite {} · CryptoKit OK", answer.s("sqlite")))
         }
-        cmd @ ("join"|"link"|"setup")=> setup::run(cmd,&args[1..]),
-        cmd @ ("notify"|"ask"|"reply"|"pending"|"replies"|"thread"|"inbox"|"retry"|"facts"|"fact"|"status")=>client::run(cmd,&args[1..]),
-        "server"=>server::run(&args[1..]),
-        "install"=>install::run(&args[1..]),
-        "hook"=>events::run(&args[1..]),
+        cmd @ ("join" | "link" | "setup") => setup::run(cmd, &args[1..]),
+        cmd @ ("notify" | "ask" | "reply" | "pending" | "replies" | "thread" | "inbox" | "retry" | "facts" | "fact" | "status") => client::run(cmd, &args[1..]),
+        "server" => server::run(&args[1..]),
+        "install" => install::run(&args[1..]),
+        "hook" => events::run(&args[1..]),
         "--version" | "version" => platform::line(VERSION),
-        ""|"help"|"-h"|"--help"=>platform::line(assets::HELP),
-        _=>Err(fail(400,"不认识这个命令。运行 teamlink --help 查看用法。")),
+        "" | "help" | "-h" | "--help" => platform::line(assets::HELP),
+        _ => Err(fail(400, "不认识这个命令。运行 teamlink --help 查看用法。")),
     }
 }
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if let Err(e)=run(&args) {
-        eprintln!("{}",e.message);
+    if let Err(e) = run(&args) {
+        eprintln!("{}", e.message);
         std::process::exit(1);
     }
 }

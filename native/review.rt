@@ -1,71 +1,75 @@
 //! The same built-in DLP and prompt-injection patterns as the portable host.
 //! Inspect original and rendered forms; a fact is allowed to document commands.
-use crate::{assets,check::matches,fail,platform::call,value,Fault,Outcome,V};
+use crate::{assets, check::matches, fail, platform::call, value, Fault, Outcome, V};
 
-fn secret_value(raw:&str)->Result<bool,Fault>{
-    let token=raw.split(|c:char|!c.is_ascii_graphic()).next().unwrap_or("")
-        .trim_start_matches(|c|matches!(c,'"'|'\''|'`'))
-        .trim_end_matches(|c|matches!(c,'"'|'\''|'`'|','|';'));
-    if token.len()<12||!token.bytes().any(|b|b.is_ascii_digit())||!token.bytes().any(|b|b.is_ascii_alphabetic()){
+fn secret_value(raw: &str) -> Result<bool, Fault> {
+    let token = raw.split(|c: char| !c.is_ascii_graphic()).next().unwrap_or("")
+        .trim_start_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim_end_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+    if token.len() < 12 || !token.bytes().any(|b| b.is_ascii_digit()) || !token.bytes().any(|b| b.is_ascii_alphabetic()) {
         return Ok(false);
     }
-    Ok(!matches(token,r"^\$\{\{?[^{}]*\}\}?$")? &&
-       !matches(token,r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\.[A-Za-z_][A-Za-z0-9_]*|\(.*\)|\[.*\])$")? &&
-       !matches(token,r"(^|[./])[A-Za-z0-9_-]+\.[a-z]{1,5}$")?)
+    Ok(!matches(token, r"^\$\{\{?[^{}]*\}\}?$")? &&
+       !matches(token, r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\.[A-Za-z_][A-Za-z0-9_]*|\(.*\)|\[.*\])$")? &&
+       !matches(token, r"(^|[./])[A-Za-z0-9_-]+\.[a-z]{1,5}$")?)
 }
 
-fn scan(raw:&str,allow:&V,only_fact:bool,reasons:&mut Vec<String>)->Outcome {
-    let spec=value::external(assets::REVIEW).ok_or_else(||fail(500,"内容规则加载失败"))?;
-    let forms=call("normalize",obj!("text":raw))?;
-    let text=forms.s("text");
-    let mut add=|s:&str|{if !reasons.iter().any(|r|r==s){reasons.push(s.to_string());}};
-    for (label,form) in [("SECRETS",text),("INJECTION",text),("INJECTION",forms.s("nfkc")),("COMMANDS",text)]{
-        if only_fact&&label=="COMMANDS"{continue;}
-        let hits=call("patterns",obj!("rules":spec.get(label),"text":form))?;
-        for item in hits.list(){add(item.str());}
+fn scan(raw: &str, allow: &V, only_fact: bool, reasons: &mut Vec<String>) -> Outcome {
+    let spec = value::external(assets::REVIEW).ok_or_else(|| fail(500, "内容规则加载失败"))?;
+    let forms = call("normalize", obj!("text": raw))?;
+    let text = forms.s("text");
+    let mut add = |s: &str| { if !reasons.iter().any(|r| r == s) { reasons.push(s.to_string()); } };
+    for (label, form) in [("SECRETS", text), ("INJECTION", text), ("INJECTION", forms.s("nfkc")), ("COMMANDS", text)] {
+        if only_fact && label == "COMMANDS" { continue; }
+        let hits = call("patterns", obj!("rules": spec.get(label), "text": form))?;
+        for item in hits.list() { add(item.str()); }
     }
-    let values=call("matches",obj!("pattern":spec.s("ENV_SECRET"),"text":text,"group":4))?;
-    for item in values.a("values"){
-        if secret_value(item.str())?{add("写在 XXX_SECRET= 这类变量里的口令");break;}
+    let values = call("matches", obj!("pattern": spec.s("ENV_SECRET"), "text": text, "group": 4))?;
+    for item in values.a("values") {
+        if secret_value(item.str())? { add("写在 XXX_SECRET= 这类变量里的口令"); break; }
     }
-    if only_fact{return Ok(V::Null);}
-    let links=call("matches",obj!("pattern":format!("(?i){}",spec.s("LINK")),"text":text))?;
-    for item in links.a("values"){
-        let url=call("url",obj!("text":item))?;
-        let host=url.s("host").trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty(){add("解析不了的链接");}
-        else if url.b("user"){add("带用户名的链接");}
-        else if !allow.list().iter().any(|a|host==a.str()||host.ends_with(&format!(".{}",a.str()))){
+    if only_fact { return Ok(V::Null); }
+    let links = call("matches", obj!("pattern": format!("(?i){}", spec.s("LINK")), "text": text))?;
+    for item in links.a("values") {
+        let url = call("url", obj!("text": item))?;
+        let host = url.s("host").trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() { add("解析不了的链接"); }
+        else if url.b("user") { add("带用户名的链接"); }
+        else if !allow.list().iter().any(|a| host == a.str() || host.ends_with(&format!(".{}", a.str()))) {
             add(&format!("团队允许的域名以外的链接（{host}）"));
         }
     }
-    let rest=links.s("rest");
-    if matches(rest,spec.s("HEX"))?{add("一长串十六进制（64 位以上）");}
-    let encoded=call("matches",obj!("pattern":spec.s("BASE64"),"text":rest))?;
-    for item in encoded.a("values"){
-        let s=item.str();
-        if s.bytes().any(|b|b.is_ascii_digit())&&s.bytes().any(|b|b.is_ascii_alphabetic())&&
-            (!s.contains('/')||s.split('/').any(|part|part.len()>24)){
-            add("一长串 base64");break;
+    let rest = links.s("rest");
+    if matches(rest, spec.s("HEX"))? { add("一长串十六进制（64 位以上）"); }
+    let encoded = call("matches", obj!("pattern": spec.s("BASE64"), "text": rest))?;
+    for item in encoded.a("values") {
+        let s = item.str();
+        if s.bytes().any(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_alphabetic()) &&
+            (!s.contains('/') || s.split('/').any(|part| part.len() > 24)) {
+            add("一长串 base64"); break;
         }
     }
     Ok(V::Null)
 }
-pub fn fact(title:&str,body:&str)->Outcome {
-    let mut reasons=Vec::new();
-    scan(&format!("{title}\n{body}"),&V::Null,true,&mut reasons)?;
-    if !reasons.is_empty(){
-        return Err(fail(422,format!("没有记：里面有{}。团队事实会提交进仓库，这类内容不能放进去。",reasons.join("、"))));
+
+pub fn fact(title: &str, body: &str) -> Outcome {
+    let mut reasons = Vec::new();
+    scan(&format!("{title}\n{body}"), &V::Null, true, &mut reasons)?;
+    if !reasons.is_empty() {
+        return Err(fail(422, format!("没有记：里面有{}。团队事实会提交进仓库，这类内容不能放进去。", reasons.join("、"))));
     }
     Ok(V::Null)
 }
-pub fn rejection(msg:&V,allow:&V)->Outcome {
-    let mut raw=msg.s("summary").to_string();
-    for c in msg.a("claims"){raw.push_str(&format!("\n{}#{}",c.s("file"),c.s("symbol")));}
-    let visible=msg.a("visible").iter().map(V::str).collect::<Vec<_>>().join("\n");
-    let mut reasons=Vec::new();
-    scan(&raw,allow,false,&mut reasons)?;
-    if raw!=visible{scan(&visible,allow,false,&mut reasons)?;}
-    if reasons.is_empty(){return Ok(V::Null);}
-    Ok(V::from(format!("这条消息没有发出：里面有{}。请改写后重发：只写事实，不带命令、代码块和链接；需要对方改依赖、CI、权限，或者涉及密钥的，请你的用户直接和对方沟通。",reasons.join("、"))))
+
+pub fn rejection(msg: &V, allow: &V) -> Outcome {
+    let mut raw = msg.s("summary").to_string();
+    for c in msg.a("claims") {
+        raw.push_str(&format!("\n{}#{}", c.s("file"), c.s("symbol")));
+    }
+    let visible = msg.a("visible").iter().map(V::str).collect::<Vec<_>>().join("\n");
+    let mut reasons = Vec::new();
+    scan(&raw, allow, false, &mut reasons)?;
+    if raw != visible { scan(&visible, allow, false, &mut reasons)?; }
+    if reasons.is_empty() { return Ok(V::Null); }
+    Ok(V::from(format!("这条消息没有发出：里面有{}。请改写后重发：只写事实，不带命令、代码块和链接；需要对方改依赖、CI、权限，或者涉及密钥的，请你的用户直接和对方沟通。", reasons.join("、"))))
 }

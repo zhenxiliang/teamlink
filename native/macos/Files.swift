@@ -35,7 +35,9 @@ func checkPath(_ path: String, directory: Bool = false) throws {
         guard (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG) else {
             throw Failure("路径不是普通\(directory ? "目录" : "文件")：\(path)")
         }
-    } else if errno != ENOENT { throw ioFailure(path) }
+    } else if errno != ENOENT {
+        throw ioFailure(path)
+    }
 }
 
 private func ioFailure(_ path: String) -> Failure {
@@ -57,7 +59,7 @@ private func readLocal(_ path: String, limit: Int) throws -> Any {
     guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= limit else {
         throw Failure("不是普通文件或文件过大：\(path)")
     }
-    let data = try file.read(upToCount: limit+1) ?? Data()
+    let data = try file.read(upToCount: limit + 1) ?? Data()
     guard data.count <= limit, let value = String(data: data, encoding: .utf8) else {
         throw Failure("本地文件不是有效的 UTF-8 或超过上限：\(path)")
     }
@@ -92,7 +94,7 @@ private func git(_ args: [String], cwd: String) throws -> Any {
     p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
     p.arguments = ["--no-optional-locks"] + args
     if !cwd.isEmpty { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
-    p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT":"0"]) { _, new in new }
+    p.environment = ProcessInfo.processInfo.environment.merging(["GIT_TERMINAL_PROMPT": "0"]) { _, new in new }
     let out = Pipe()
     p.standardInput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
@@ -115,13 +117,17 @@ private func acquire(_ path: String, stale: Int) throws -> Any {
     try makeDir((path as NSString).deletingLastPathComponent)
     var info = stat()
     if lstat(path, &info) == 0 {
-        let age = nowMillis() - Int64(info.st_mtimespec.tv_sec) * 1000 - Int64(info.st_mtimespec.tv_nsec/1_000_000)
-        guard age > stale, let files = try? fm.contentsOfDirectory(atPath: path), files.count <= 1 else { return NSNull() }
+        let age =
+            nowMillis() - Int64(info.st_mtimespec.tv_sec) * 1000 - Int64(info.st_mtimespec.tv_nsec / 1_000_000)
+        guard age > stale, let files = try? fm.contentsOfDirectory(atPath: path), files.count <= 1 else {
+            return NSNull()
+        }
         if let f = files.first {
             let parts = f.split(separator: "-", maxSplits: 2)
             guard parts.count == 3, parts[0] == "owner", let pid = Int32(parts[1]), pid > 0,
-                  UUID(uuidString: String(parts[2])) != nil, kill(pid, 0) != 0, errno == ESRCH,
-                  unlink(path + "/" + f) == 0 else { return NSNull() }
+                UUID(uuidString: String(parts[2])) != nil, kill(pid, 0) != 0, errno == ESRCH,
+                unlink(path + "/" + f) == 0
+            else { return NSNull() }
         }
         if rmdir(path) != 0 { return NSNull() }
     }
@@ -147,13 +153,12 @@ func files(_ op: String, _ d: Map) throws -> Any {
     case "sameFile":
         var a = stat(), b = stat()
         let left = try safePath(path), right = try safePath(d.s("other"))
-        return stat(left, &a) == 0 && stat(right, &b) == 0 &&
-            a.st_ino == b.st_ino && a.st_dev == b.st_dev
+        return stat(left, &a) == 0 && stat(right, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
     case "absolute": return try localPath(path)
     case "hostname": return ProcessInfo.processInfo.hostName
     case "git": return try git(d["args"] as? [String] ?? [], cwd: d.s("cwd"))
     case "mkdir": try makeDir(path)
-    case "read": return try readLocal(path, limit: d.n("limit") > 0 ? d.n("limit") : 8*1024*1024)
+    case "read": return try readLocal(path, limit: d.n("limit") > 0 ? d.n("limit") : 8 * 1024 * 1024)
     case "write": try atomic(path, Data(d.s("text").utf8), d.n("mode"), exclusive: d.b("new"))
     case "list":
         try checkPath(path, directory: true)
@@ -172,8 +177,9 @@ func files(_ op: String, _ d: Map) throws -> Any {
         let token = d.s("token")
         guard token.hasPrefix("owner-\(getpid())-"), !token.contains("/") else { throw Failure("无效的锁") }
         if unlink(path + "/" + token) == 0 { rmdir(path) }
-    case "iso": return iso.string(from: Date(timeIntervalSince1970: Double(d.n("ms"))/1000))
-    case "millis": return iso.date(from: d.s("text")).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
+    case "iso": return iso.string(from: Date(timeIntervalSince1970: Double(d.n("ms")) / 1000))
+    case "millis":
+        return iso.date(from: d.s("text")).map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
     case "sleep": Thread.sleep(forTimeInterval: Double(max(0, d.n("ms"))) / 1000)
     case "uuid": return UUID().uuidString.lowercased()
     case "executable":

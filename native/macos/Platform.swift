@@ -29,9 +29,9 @@ private func invoke(_ op: String, _ d: Map) throws -> Any {
         let valid = key.publicKey.isValidSignature(try key.signature(for: msg), for: msg)
         return ["sqlite": String(cString: sqlite3_libversion()), "signature": valid] as Map
     case "keys", "sha", "sign", "verify", "publicKey": return try signing(op, d)
-    case "normalize", "test", "patterns", "matches", "url": return try unicodeCall(op,d)
-    case "dbOpen", "dbRun", "dbExec", "dbSnapshot", "dbClose": return try database(op,d)
-    case "listen", "next", "reply", "drain": return try listener(op,d)
+    case "normalize", "test", "patterns", "matches", "url": return try unicodeCall(op, d)
+    case "dbOpen", "dbRun", "dbExec", "dbSnapshot", "dbClose": return try database(op, d)
+    case "listen", "next", "reply", "drain": return try listener(op, d)
     case "request": return try httpRequest(d)
     default: return try files(op, d)
     }
@@ -44,10 +44,12 @@ private var result = Data()
 public func tlInvoke(_ src: UnsafePointer<UInt8>, _ n: Int) -> Int {
     autoreleasepool {
         result = Data()
-        guard n > 0, n <= 64*1024*1024 else { return 0 }
+        guard n > 0, n <= 64 * 1024 * 1024 else { return 0 }
         var response: Map
         do {
-            guard let req = try JSONSerialization.jsonObject(with: Data(bytes: src, count: n)) as? Map else { return 0 }
+            guard let req = try JSONSerialization.jsonObject(with: Data(bytes: src, count: n)) as? Map else {
+                return 0
+            }
             response = ["value": try invoke(req.s("op"), req["data"] as? Map ?? [:])]
         } catch let e as Failure {
             response = ["status": e.status, "error": e.message]
@@ -55,7 +57,8 @@ public func tlInvoke(_ src: UnsafePointer<UInt8>, _ n: Int) -> Int {
             response = ["status": 500, "error": (error as NSError).localizedDescription]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: response, options: [.withoutEscapingSlashes]),
-              data.count <= 64*1024*1024 else { return 0 }
+            data.count <= 64 * 1024 * 1024
+        else { return 0 }
         result = data
         return data.count
     }

@@ -1,32 +1,39 @@
 //! Protocol validation before local enqueue or a server transaction.
-use crate::{fail,platform::call,render,Fault,Outcome,V};
+use crate::{fail, platform::call, render, Fault, Outcome, V};
 
-pub fn matches(text:&str,pattern:&str)->Result<bool,Fault>{
-    Ok(call("test",obj!("text":text,"pattern":pattern))?.yes())
+pub fn matches(text: &str, pattern: &str) -> Result<bool, Fault> {
+    Ok(call("test", obj!("text": text, "pattern": pattern))?.yes())
 }
-pub fn name(n:&str)->Outcome{
-    let trimmed=n.trim_matches(render::space);
-    if trimmed.is_empty(){return Err(fail(400,"成员名不能为空"));}
-    if trimmed!=n{return Err(fail(400,"成员名前后不能有空格"));}
-    if n.chars().any(|c|c.is_control()||c=='\u{2028}'||c=='\u{2029}'){return Err(fail(400,"成员名不能有控制字符和换行"));}
-    if matches(n,r"\p{Default_Ignorable_Code_Point}")?{return Err(fail(400,"成员名不能有看不见的字符（零宽字符、方向控制符、标签字符）"));}
-    if n.contains('<')||n.contains('>'){return Err(fail(400,"成员名不能有尖括号"));}
-    if n.contains("（本人写的）"){return Err(fail(400,"成员名里不能有（本人写的）"));}
-    if n.to_lowercase().contains("teamlink"){return Err(fail(400,"成员名里不能有 teamlink（留给服务器发的系统消息）"));}
-    if n.chars().count()>32{return Err(fail(400,"成员名最长 32 个字"));}
+
+pub fn name(n: &str) -> Outcome {
+    let trimmed = n.trim_matches(render::space);
+    if trimmed.is_empty() { return Err(fail(400, "成员名不能为空")); }
+    if trimmed != n { return Err(fail(400, "成员名前后不能有空格")); }
+    if n.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}') {
+        return Err(fail(400, "成员名不能有控制字符和换行"));
+    }
+    if matches(n, r"\p{Default_Ignorable_Code_Point}")? {
+        return Err(fail(400, "成员名不能有看不见的字符（零宽字符、方向控制符、标签字符）"));
+    }
+    if n.contains('<') || n.contains('>') { return Err(fail(400, "成员名不能有尖括号")); }
+    if n.contains("（本人写的）") { return Err(fail(400, "成员名里不能有（本人写的）")); }
+    if n.to_lowercase().contains("teamlink") {
+        return Err(fail(400, "成员名里不能有 teamlink（留给服务器发的系统消息）"));
+    }
+    if n.chars().count() > 32 { return Err(fail(400, "成员名最长 32 个字")); }
     Ok(V::from(n))
 }
 
-pub fn claims(list:&V)->Outcome{
-    let mut checks=Vec::new();
-    if list.list().len()<=20{
-        for c in list.list(){
-            let file=c.s("file");
-            let sym=c.s("symbol");
-            let valid=(1..=300).contains(&file.chars().map(|ch| if (ch as u32)>65535{2}else{1}).sum::<i32>())&&
-                !file.chars().any(|ch|ch<' '||matches!(ch,'\u{7f}'|'<'|'>'|'`'))&&
-                matches(sym,r"\A[\p{L}_$][\p{L}\p{N}_$.]{0,119}\z")?;
-            checks.push(if valid {V::Null} else {V::from(format!("声明的文件路径或符号名格式不对：{}#{}",render::excerpt(file,60),render::excerpt(sym,60)))});
+pub fn claims(list: &V) -> Outcome {
+    let mut checks = Vec::new();
+    if list.list().len() <= 20 {
+        for c in list.list() {
+            let file = c.s("file");
+            let sym = c.s("symbol");
+            let valid = (1..=300).contains(&file.chars().map(|ch| if (ch as u32) > 65535 { 2 } else { 1 }).sum::<i32>()) &&
+                !file.chars().any(|ch| ch<' ' || matches!(ch, '\u{7f}' | '<' | '>' | '`')) &&
+                matches(sym, r"\A[\p{L}_$][\p{L}\p{N}_$.]{0,119}\z")?;
+            checks.push(if valid { V::Null } else { V::from(format!("声明的文件路径或符号名格式不对：{}#{}", render::excerpt(file, 60), render::excerpt(sym, 60))) });
         }
     }
     Ok(V::List(checks))

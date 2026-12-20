@@ -1,7 +1,7 @@
 //! The only foreign boundary: send a value, then copy the exact response size.
 //! The application invokes the platform serially. Network callbacks do not call
 //! back into Rattle or retain borrowed buffers.
-use crate::{fail,value,Outcome,V};
+use crate::{fail, value, Outcome, V};
 use std::io::{self, Write};
 
 unsafe extern "C" {
@@ -13,29 +13,34 @@ unsafe extern "C" {
 }
 
 pub fn now() -> i64 { tl_now() }
+
 pub fn mono() -> i64 { tl_mono() }
+
 pub fn tty() -> bool { tl_tty() }
 
 pub fn call(op: &str, data: V) -> Outcome {
-    let frame=obj!("op":op,"data":data).encode();
-    let len=tl_invoke(frame.as_bytes());
-    if len==0 || len>64*1024*1024 { return Err(fail(500, "系统接口返回数据过大或为空")); }
-    let mut out=vec![0u8;len];
-    if tl_copy(&mut out)!=len { return Err(fail(500, "系统接口返回长度错误")); }
-    let text=String::from_utf8(out).map_err(|_| fail(500,"系统接口没有返回 UTF-8"))?;
-    let mut result=value::decode(&text).ok_or_else(||fail(500,format!("系统接口响应错误：{op}")))?;
-    if result.has("error") {return Err(fail(result.n("status") as i32,result.s("error")));}
-    if let V::Map(ref mut fields)=result {
-        if fields.len()==1 && fields[0].0=="value" {return Ok(fields.remove(0).1);}
+    let frame = obj!("op": op, "data": data).encode();
+    let len = tl_invoke(frame.as_bytes());
+    if len == 0 || len > 64 * 1024 * 1024 { return Err(fail(500, "系统接口返回数据过大或为空")); }
+    let mut out = vec![0u8; len];
+    if tl_copy(&mut out) != len { return Err(fail(500, "系统接口返回长度错误")); }
+    let text = String::from_utf8(out).map_err(|_| fail(500, "系统接口没有返回 UTF-8"))?;
+    let mut result = value::decode(&text).ok_or_else(|| fail(500, format!("系统接口响应错误：{op}")))?;
+    if result.has("error") {
+        return Err(fail(result.n("status") as i32, result.s("error")));
     }
-    Err(fail(500,format!("系统接口响应缺字段：{op}")))
+    if let V::Map(ref mut fields) = result {
+        if fields.len() == 1 && fields[0].0 == "value" { return Ok(fields.remove(0).1); }
+    }
+    Err(fail(500, format!("系统接口响应缺字段：{op}")))
 }
 
-pub fn emit(text:&str) -> Outcome {
-    let mut out=io::stdout().lock();
-    out.write_all(text.as_bytes()).and_then(|_|out.flush()).map_err(|_|fail(500,"无法写入标准输出"))?;
+pub fn emit(text: &str) -> Outcome {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes()).and_then(|_| out.flush()).map_err(|_| fail(500, "无法写入标准输出"))?;
     Ok(V::Null)
 }
-pub fn line(text:&str) -> Outcome {
-    if text.ends_with('\n') {emit(text)} else {emit(&format!("{text}\n"))}
+
+pub fn line(text: &str) -> Outcome {
+    if text.ends_with('\n') { emit(text) } else { emit(&format!("{text}\n")) }
 }
