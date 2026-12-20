@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Apple Silicon Rattle builder. Project-local toolchain and cache; no Docker."""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+Path = pathlib.Path
+ROOT = Path(__file__).resolve().parent.parent
+TAG = 'rattle-native-aarch64-macos-2026-12-20'
+REV = '07a12b43d647f6d9bffb1625e9fc3f532fa7367e'
+SHA = '5b3a72f703b4e45b33d2905344ba993d4a5e89c6a2ac9516c8640ddf89dd7e9d'
+REPO = 'https://github.com/punnerud/rattle'
+SUBDIRS = ['rattle/library', 'rattle/compiler/backend/runtime/darwin',
+           'rattle/tools/rattle-mac', 'rattle/tools/arm64-port/W6.3']
+CACHE = Path(os.environ.get('RATTLE_MAC_HOME', ROOT / 'build' / 'rattle-mac')).resolve()
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check(path):
+    exe = path / 'rattle'
+    src = path / 'mac-toolchain'
+    if not exe.is_file() or not (src / '.git').is_dir():
+        sys.exit('没有社区版工具链。先执行 tools/rattle-mac --prepare，或设置 RATTLE_MAC_HOME。')
+    if digest(exe) != SHA:
+        sys.exit('Rattle compiler checksum mismatch')
+    sp.run(['codesign', '-v', exe], check=True)
+    head = sp.check_output(['git', '-C', src, 'rev-parse', 'HEAD'], text=True).strip()
+    dirty = sp.check_output(['git', '-C', src, 'status', '--porcelain', '--', *SUBDIRS])
+    if head != REV or dirty:
+        sys.exit('Rattle tool sources differ from the pinned release')
+    return exe, src / 'rattle'
+
+
+def prepare():
+    if CACHE.exists():
+        check(CACHE)
+        return
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=CACHE.parent) as tmp:
+        path = Path(tmp) / 'stage'
+        path.mkdir()
+        src = path / 'mac-toolchain'
+        sp.run(['git', 'clone', '--no-tags', '--branch', TAG, '--sparse', '--depth=1',
+                '--filter=blob:none', REPO + '.git', src], check=True)
+        sp.run(['git', '-C', src, 'sparse-checkout', 'set', *SUBDIRS], check=True)
+        sp.run(['curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+                '--max-time', '900', '--retry', '2', '-o', path / 'rattle',
+                REPO + '/releases/download/' + TAG + '/rattle-aarch64-macos'], check=True)
+        check(path)
+        (path / 'rattle').chmod(0o755)
+        path.rename(CACHE)
+
+
+def sbpath(path):
+    return json.dumps(str(path), ensure_ascii=False)
+
+
+def build(source, target, scratch):
+    exe, tools = check(CACHE)
+    if source.suffix not in ('.rt', '.crates') or not source.is_file():
+        sys.exit('provide a .rt entry point or a .crates file')
+    if target == source or (target.exists() and not target.is_file()):
+        sys.exit('unsafe output path')
+    if target.exists():
+        with target.open('rb') as f:
+            if f.read(4) != b'\xcf\xfa\xed\xfe':
+                sys.exit('refusing to overwrite an unrelated file')
+    scratch.mkdir(exist_ok=True, parents=True)
+    for part in ('tmp', 'home', 'store'):
+        (scratch / part).mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch / 'tmp') as tmp:
+        tmp = Path(tmp)
+        manifest = source
+        if source.suffix == '.rt':
+            # The upstream manifest grammar splits whitespace and strips '#'.
+            # Use a private, relative alias; preserve neighbouring module roots.
+            folder = tmp / 'src'
+            name = source.name
+            if '#' in name or any(c.isspace() for c in name):
+                folder.mkdir()
+                name = 'entry.rt'
+                for sibling in source.parent.iterdir():
+                    if sibling == source or sibling.name.startswith('.'):
+                        continue
+                    if sibling.suffix == '.rt' or sibling.is_dir():
+                        (folder / sibling.name).symlink_to(sibling)
+                while (folder / name).is_symlink():
+                    name = '_' + name
+                (folder / name).symlink_to(source)
+            else:
+                folder.symlink_to(source.parent, target_is_directory=True)
+            manifest = tmp / 'main.crates'
+            manifest.write_text(f'app src/{name} std\n', encoding='utf8')
+        binary = tmp / 'program'
+        env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='en_US.UTF-8',
+                   TMPDIR=str(tmp), HOME=str(scratch / 'home'), PYTHONDONTWRITEBYTECODE='1',
+                   RATTLE_BIN=str(exe), RATTLE_LIB='none', RATTLE_STORE=str(scratch / 'store'),
+                   CLANG_MODULE_CACHE_PATH=str(scratch / 'clang'))
+        # Build cache and SDK metadata are sufficient. Never pass the invoking
+        # shell's tokens/SSH agent or write to the user's home configuration.
+        profile = f'''(version 1)
+(allow default)
+(deny network*)
+(deny file-read* (subpath "/Users"))
+(allow file-read-metadata)
+(allow file-read* (subpath {sbpath(tools)}) (literal {sbpath(exe)}) (subpath {sbpath(source.parent)}) (subpath {sbpath(scratch)}))
+(deny file-write*)
+(allow file-write* (subpath {sbpath(scratch)}) (literal "/dev/null"))'''
+        sp.run(['/usr/bin/sandbox-exec', '-p', profile, tools / 'tools/rattle-mac/build.sh',
+                manifest, '-o', binary], cwd=source.parent, env=env, check=True, timeout=600)
+        sp.run(['codesign', '-v', binary], check=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            path = Path(staging) / 'program'
+            shutil.copyfile(binary, path)
+            path.chmod(0o755)
+            path.replace(target)
+        print(f'{target}  darwin-arm64  SHA256 {digest(target)}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('source', nargs='?', type=Path, help='entry.rt or a .crates manifest; default: TeamLink')
+    p.add_argument('-o', '--output', type=Path)
+    p.add_argument('--prepare', action='store_true', help='download and verify the pinned community build tools, then exit')
+    p.add_argument('--check', action='store_true', help='verify cached tools, then exit')
+    args = p.parse_args()
+    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+        sys.exit('需要 Apple Silicon Mac')
+    if args.prepare or args.check:
+        if args.prepare:
+            prepare()
+        check(CACHE)
+        print(f'{TAG} {REV} {CACHE}')
+        return
+    source = (args.source or ROOT / 'rattle/teamlink.crates').resolve()
+    out = args.output or (source.with_suffix('') if args.source else ROOT / 'bin/native/darwin-arm64/teamlink-core')
+    if out.is_symlink():
+        sys.exit('refusing a symlink output')
+    build(source, out.resolve(), CACHE.parent / 'rattle-build' / SHA[:12])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (sp.CalledProcessError, sp.TimeoutExpired, OSError) as exc:
+        sys.exit(f'Rattle: {exc}')

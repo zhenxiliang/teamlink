@@ -66,6 +66,16 @@ function queue(n) {
   if (n) {
     const a = add(n + 1, 'answer', '明天', from, to, q.id);
     measure('poll-hit/' + n, 25, poll, (r) => assert.deepEqual(r.ids, [a.id]), restore);
+    measure('mixed/' + n, 15, () => engine.deliver(to, activity), r => {
+      assert.equal(r.ids[0], a.id);
+      assert.equal(r.ids[1], 'n_0000000001');
+      assert.ok(Buffer.byteLength(r.text) <= 8000);
+    }, restore);
+    engine.deliver(to, activity);
+    measure('pending/' + n, 15, () => engine.deliver(to, activity), r => {
+      assert.deepEqual(r.ids, [], 'same sender waits for the previous batch');
+    });
+    restore();
     measure('inbox/' + n, 11, () => engine.inbox(to, repo.id, false), (r) => assert.equal(r.count, n + 1));
   }
   store.db.close();

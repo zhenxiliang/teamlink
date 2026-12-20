@@ -18,6 +18,8 @@ export PATH=$BASE/node/bin:$PATH
 
 # 服务器只用 Node 自带的模块，没有要装的依赖；先确认这个版本已经上传
 cd "$REL"
+# 实际运行目标 CPU 上的内核，失败则不切换版本或改写服务文件。
+TEAMLINK_RATTLE_BIN= "$BASE/node/bin/node" bin/check-core.js
 
 mkdir -p "$BASE/data"
 if [ ! -f "$BASE/env" ]; then

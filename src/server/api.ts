@@ -2,7 +2,7 @@
 // 这一版的连接器只用 /api/v2/ 下的路径：旧服务器没有这些路径，验签之前就回 404，不会记送达、建成员。
 // 旧路径只给没带协议头（或版本更低）的旧连接器：不执行处理逻辑、不记送达，按接口给出升级提示；带着协议头来的返回 404。
 
-import { spawn } from 'node:child_process';
+import { packageReader } from './package.ts';
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
@@ -46,7 +46,6 @@ function send(res: ServerResponse, status: number, body: unknown, type = 'applic
 }
 
 const INSTALL_SCRIPT = fileURLToPath(new URL('./install.sh', import.meta.url));
-const APP_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 /** 安装脚本里的服务器地址来自 Host 头，会写进 shell 脚本，所以只接受主机名或 IP 加端口。 */
 const SAFE_HOST = /^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:\d{1,5})?$/;
 
@@ -127,6 +126,7 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
   }
 
   const routes = createRoutes(engine);
+  const download = packageReader();
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // 请求行里的地址解析不了（比如 GET //[）：直接 400。不能抛到 try 外面，async 回调里没接住的异常会让进程退出
@@ -149,14 +149,12 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
         return send(res, 200, script, 'text/x-shellscript; charset=utf-8');
       }
       if (req.method === 'GET' && url.pathname === '/download/teamlink.tar.gz') {
-        // 本地连接器只需要 bin、src 和 package.json，不需要任何 npm 依赖
-        const tar = spawn('tar', ['-czf', '-', '--exclude', '.DS_Store', '-C', APP_ROOT, 'bin', 'src', 'package.json'], {
-          stdio: ['ignore', 'pipe', 'ignore'],
-          env: { ...process.env, COPYFILE_DISABLE: '1' },
+        const tar = await download();
+        res.writeHead(200, {
+          'content-type': 'application/gzip', 'content-length': tar.length,
+          'cache-control': 'no-store', [PROTOCOL_HEADER]: String(PROTOCOL),
         });
-        res.writeHead(200, { 'content-type': 'application/gzip', 'cache-control': 'no-store', [PROTOCOL_HEADER]: String(PROTOCOL) });
-        tar.stdout.pipe(res);
-        tar.on('error', () => res.destroy());
+        res.end(tar);
         return;
       }
       const current = Number(req.headers[PROTOCOL_HEADER]) >= PROTOCOL;

@@ -1,0 +1,522 @@
+{
+  "node": "v24.21.0",
+  "sqlite": "3.53.4",
+  "os": "darwin",
+  "arch": "arm64",
+  "rounds": 3,
+  "aggregate": "median of per-run medians and median of per-run p95 values (ms)",
+  "metrics": {
+    "poll-empty/0": {
+      "runs": 25,
+      "parent": {
+        "median_ms": 0.0127,
+        "p95_ms": 0.0189
+      },
+      "candidate": {
+        "median_ms": 0.1235,
+        "p95_ms": 0.3275
+      }
+    },
+    "activity/0": {
+      "runs": 25,
+      "parent": {
+        "median_ms": 0.0115,
+        "p95_ms": 0.0165
+      },
+      "candidate": {
+        "median_ms": 0.18,
+        "p95_ms": 0.2503
+      }
+    },
+    "poll-empty/5000": {
+      "runs": 25,
+      "parent": {
+        "median_ms": 21.6578,
+        "p95_ms": 28.2589
+      },
+      "candidate": {
+        "median_ms": 0.1061,
+        "p95_ms": 0.1488
+      }
+    },
+    "activity/5000": {
+      "runs": 25,
+      "parent": {
+        "median_ms": 23.8544,
+        "p95_ms": 29.3909
+      },
+      "candidate": {
+        "median_ms": 6.398,
+        "p95_ms": 7.8664
+      }
+    },
+    "poll-hit/5000": {
+      "runs": 25,
+      "parent": {
+        "median_ms": 22.4032,
+        "p95_ms": 28.0393
+      },
+      "candidate": {
+        "median_ms": 0.2201,
+        "p95_ms": 0.2882
+      }
+    },
+    "mixed/5000": {
+      "runs": 15,
+      "parent": {
+        "median_ms": 22.6162,
+        "p95_ms": 30.0222
+      },
+      "candidate": {
+        "median_ms": 12.6874,
+        "p95_ms": 14.3276
+      }
+    },
+    "pending/5000": {
+      "runs": 15,
+      "parent": {
+        "median_ms": 24.9471,
+        "p95_ms": 31.3161
+      },
+      "candidate": {
+        "median_ms": 8.5894,
+        "p95_ms": 9.0451
+      }
+    },
+    "inbox/5000": {
+      "runs": 11,
+      "parent": {
+        "median_ms": 41.0273,
+        "p95_ms": 46.2513
+      },
+      "candidate": {
+        "median_ms": 17.3715,
+        "p95_ms": 19.7814
+      }
+    },
+    "stats-sparse/2500": {
+      "runs": 11,
+      "parent": {
+        "median_ms": 277.6394,
+        "p95_ms": 299.416
+      },
+      "candidate": {
+        "median_ms": 32.2265,
+        "p95_ms": 33.7839
+      }
+    },
+    "stats-dense/2500": {
+      "runs": 11,
+      "parent": {
+        "median_ms": 363.1869,
+        "p95_ms": 398.4827
+      },
+      "candidate": {
+        "median_ms": 35.7345,
+        "p95_ms": 37.3695
+      }
+    },
+    "hook": {
+      "runs": 21,
+      "parent": {
+        "median_ms": 49.504,
+        "p95_ms": 59.447
+      },
+      "candidate": {
+        "median_ms": 47.671,
+        "p95_ms": 60.356
+      }
+    },
+    "notify": {
+      "runs": 21,
+      "parent": {
+        "median_ms": 67.288,
+        "p95_ms": 78.736
+      },
+      "candidate": {
+        "median_ms": 68.55,
+        "p95_ms": 75.191
+      }
+    }
+  },
+  "samples": [
+    {
+      "parent": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.0128,
+          "p95_ms": 0.0189
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.0113,
+          "p95_ms": 0.0165
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 22.9985,
+          "p95_ms": 31.3314
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 25.4069,
+          "p95_ms": 31.5215
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 22.149,
+          "p95_ms": 28.85
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 22.6162,
+          "p95_ms": 30.5097
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 25.8252,
+          "p95_ms": 32.8904
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 38.6789,
+          "p95_ms": 44.5916
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 291.0957,
+          "p95_ms": 308.9271
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 375.479,
+          "p95_ms": 412.7586
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 49.504,
+          "p95_ms": 59.447
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 67.288,
+          "p95_ms": 78.736
+        }
+      },
+      "candidate": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.1235,
+          "p95_ms": 0.3275
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.18,
+          "p95_ms": 0.2441
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 0.1061,
+          "p95_ms": 0.1488
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 6.398,
+          "p95_ms": 7.8664
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 0.2201,
+          "p95_ms": 0.2882
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 12.6874,
+          "p95_ms": 14.3276
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 8.5894,
+          "p95_ms": 9.0451
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 17.3715,
+          "p95_ms": 19.7814
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 32.2265,
+          "p95_ms": 33.7839
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 35.7345,
+          "p95_ms": 37.3695
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 47.671,
+          "p95_ms": 60.356
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 69.806,
+          "p95_ms": 78.802
+        }
+      }
+    },
+    {
+      "candidate": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.1448,
+          "p95_ms": 0.3453
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.3611,
+          "p95_ms": 0.521
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 0.1139,
+          "p95_ms": 0.2382
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 8.4581,
+          "p95_ms": 12.1113
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 0.255,
+          "p95_ms": 0.5118
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 15.757,
+          "p95_ms": 27.1245
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 10.7508,
+          "p95_ms": 17.544
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 19.6218,
+          "p95_ms": 24.1484
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 36.9013,
+          "p95_ms": 42.6205
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 42.1057,
+          "p95_ms": 50.2982
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 60.777,
+          "p95_ms": 66.689
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 68.55,
+          "p95_ms": 75.191
+        }
+      },
+      "parent": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.0127,
+          "p95_ms": 0.02
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.0122,
+          "p95_ms": 0.0165
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 21.0992,
+          "p95_ms": 26.5983
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 23.1058,
+          "p95_ms": 29.3909
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 23.4825,
+          "p95_ms": 28.0393
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 22.449,
+          "p95_ms": 30.0222
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 24.9471,
+          "p95_ms": 31.3161
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 41.0273,
+          "p95_ms": 46.2513
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 277.6394,
+          "p95_ms": 299.416
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 363.1869,
+          "p95_ms": 398.4827
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 53.895,
+          "p95_ms": 60.386
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 94.441,
+          "p95_ms": 107.479
+        }
+      }
+    },
+    {
+      "parent": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.0126,
+          "p95_ms": 0.0187
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.0115,
+          "p95_ms": 0.0175
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 21.6578,
+          "p95_ms": 28.2589
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 23.8544,
+          "p95_ms": 28.6538
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 22.4032,
+          "p95_ms": 27.3568
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 24.7011,
+          "p95_ms": 28.3143
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 21.9681,
+          "p95_ms": 28.3857
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 41.2153,
+          "p95_ms": 48.3014
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 269.7626,
+          "p95_ms": 291.891
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 295.9371,
+          "p95_ms": 302.2681
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 39.241,
+          "p95_ms": 44.076
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 63.507,
+          "p95_ms": 67.167
+        }
+      },
+      "candidate": {
+        "poll-empty/0": {
+          "runs": 25,
+          "median_ms": 0.0845,
+          "p95_ms": 0.1506
+        },
+        "activity/0": {
+          "runs": 25,
+          "median_ms": 0.1533,
+          "p95_ms": 0.2503
+        },
+        "poll-empty/5000": {
+          "runs": 25,
+          "median_ms": 0.0913,
+          "p95_ms": 0.1026
+        },
+        "activity/5000": {
+          "runs": 25,
+          "median_ms": 5.787,
+          "p95_ms": 5.8699
+        },
+        "poll-hit/5000": {
+          "runs": 25,
+          "median_ms": 0.1856,
+          "p95_ms": 0.2458
+        },
+        "mixed/5000": {
+          "runs": 15,
+          "median_ms": 11.7204,
+          "p95_ms": 13.0011
+        },
+        "pending/5000": {
+          "runs": 15,
+          "median_ms": 8.0413,
+          "p95_ms": 8.4478
+        },
+        "inbox/5000": {
+          "runs": 11,
+          "median_ms": 15.2259,
+          "p95_ms": 17.5443
+        },
+        "stats-sparse/2500": {
+          "runs": 11,
+          "median_ms": 30.6315,
+          "p95_ms": 31.2398
+        },
+        "stats-dense/2500": {
+          "runs": 11,
+          "median_ms": 33.9622,
+          "p95_ms": 34.5018
+        },
+        "hook": {
+          "runs": 21,
+          "median_ms": 43.771,
+          "p95_ms": 45.733
+        },
+        "notify": {
+          "runs": 21,
+          "median_ms": 50.742,
+          "p95_ms": 51.976
+        }
+      }
+    }
+  ]
+}

@@ -5,23 +5,50 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NoticeType, Presence, SendResponse } from '../shared/protocol.ts';
-import { agoText, excerpt, normalizeText } from '../shared/render.ts';
+import { core } from '../runtime/bridge.ts';
+import { agoText } from '../shared/render.ts';
 import { call, ClientError, NetworkError } from './client.ts';
 import { excludeLocally, type Identity, type RepoConfig } from './config.ts';
 import { markAnswer } from './received.ts';
-import { clearStuck, noteStuck, tryLock, writeAtomic, type FlushNote } from './state.ts';
+import { clearStuck, noteStuck, readJson, tryLock, withLock, writeAtomic, type FlushNote } from './state.ts';
 
 export const OUTBOX_DIR = '.team/outbox';
 const FAILED_DIR = `${OUTBOX_DIR}/failed`;
 
-export function saveToOutbox(root: string, payload: unknown): string {
+interface QueueOwner {
+  server: string;
+  repoId: string;
+  memberId: string;
+}
+
+export function queueOwner(cfg: RepoConfig, identity: Identity): QueueOwner {
+  return { server: cfg.server.replace(/\/+$/, ''), repoId: cfg.repoId, memberId: identity.memberId };
+}
+
+export function saveToOutbox(root: string, payload: unknown, owner?: QueueOwner, commonDir?: string): string {
   // 没有编号的补上一个，重发时服务器才能去重
   const body = payload && typeof payload === 'object' && !('clientId' in payload) ? { ...payload, clientId: randomUUID() } : payload;
-  // 文件名以毫秒时间开头：补发时按名字排序就是发送的先后
-  const path = join(root, OUTBOX_DIR, `${Date.now()}-${randomBytes(3).toString('hex')}.json`);
-  writeAtomic(path, JSON.stringify(body));
+  // 进程共享的单调序号；仍使用旧版的毫秒前缀。先保留序号，写失败允许跳号。
+  const dir = join(root, OUTBOX_DIR);
+  const path = withLock(join(dir, '.enqueue.lock'), () => {
+    const cursor = join(dir, '.sequence');
+    const last = readJson<number>(cursor);
+    let prev = typeof last === 'number' && Number.isSafeInteger(last) ? last : 0;
+    if (!prev) {
+      for (const name of readdirSync(dir)) {
+        const m = /^(\d{13})-.*\.json$/.exec(name);
+        if (m) prev = Math.max(prev, Number(m[1]));
+      }
+    }
+    const seq = Math.max(Date.now(), prev + 1);
+    writeAtomic(cursor, String(seq));
+    const file = join(dir, `${seq}-${randomBytes(6).toString('hex')}.json`);
+    const record = owner && body && typeof body === 'object' ? { ...body, _local: owner } : body;
+    writeAtomic(file, JSON.stringify(record), 0o600, true);
+    return file;
+  });
   try {
-    excludeLocally(root, '.team/');
+    excludeLocally(root, '.team/', commonDir);
   } catch {
     // 沙箱里 .git 可能是只读的；安装时已经加过排除规则
   }
@@ -36,31 +63,27 @@ export function outboxCounts(root: string): { pending: number; failed: number } 
 
 // —— 发送结果的文字：命令行的回执和补发结果共用，措辞一致 ——
 
-const LABEL: Record<NoticeType, string> = { question: '提问', answer: '回答', message: '消息' };
-
 /** 多久以前，按本机时钟算（签名校验保证了和服务器差不过 5 分钟）。 */
 export function ago(iso: string, now = Date.now()): string {
   const t = Date.parse(iso);
   return agoText(Number.isFinite(t) ? Math.max(1, Math.floor((now - t) / 60_000)) : 1);
 }
 
-const nameOf = (name: string) => normalizeText(name, true);
-
-/** 点名的人不在线时怎么说，按消息类型措辞。 */
-export function offlineText(type: NoticeType, p: Presence): string {
-  const name = nameOf(p.name);
-  if (type === 'answer') return `提问的 ${name} 已下线，他下次开工时会收到。`;
-  if (type === 'question') {
-    const when = p.lastSeenAt ? `上次活动 ${ago(p.lastSeenAt)}` : '还没开过会话';
-    return `${name} 现在不在线（${when}），回答多半要等他下次开工：先做不依赖这条信息的部分。`;
-  }
-  return `${name} 不在线，下次开工时会收到。`;
+function timed(p: Presence) {
+  const at = Date.parse(p.lastSeenAt ?? '');
+  return { ...p, minutes: Number.isFinite(at) ? Math.max(1, Math.floor((Date.now() - at) / 60000)) : 1 };
 }
 
-/** 成功发出后的回执：“已发给 X、Y。”，不在线的人各补一句。 */
+export function timedResponse(r: SendResponse) {
+  return { ...r, presence: (r.presence ?? []).map(timed) };
+}
+
+export function offlineText(type: NoticeType, p: Presence): string {
+  return core('outgoing', { action: 'offline', type, presence: timed(p) });
+}
+
 export function sentText(type: NoticeType, r: SendResponse): string {
-  const offline = (r.presence ?? []).filter((p) => !p.online);
-  return [`已发给 ${r.recipients.map(nameOf).join('、')}。`, ...offline.map((p) => offlineText(type, p))].join('');
+  return core('outgoing', { action: 'receipt', type, response: timedResponse(r) });
 }
 
 /** 退回原因：服务器 422 的正文以“这条消息没有发出：”开头，和“被退回，对方没有收到”重复，去掉，省下的字数留给原因本身。 */
@@ -68,32 +91,9 @@ export function reasonText(reason: string): string {
   return reason.replace(/^这条消息没有发出[：:]\s*/, '');
 }
 
-/** 补发结果的本地文字整段最多这么多字节（不算进服务器的 8000）。 */
-const NOTES_MAX_BYTES = 800;
-
-/**
- * 补发结果的本地文字，放在服务器文字前面：被退回的排前面，放不下的只写条数。
- * hint：结尾提示被退回的怎么办（收尾检查自己有结尾，不用这句）。
- */
+// Rattle measures the UTF-8 budget after deduplication and escaping.
 export function renderNotes(notes: FlushNote[], hint: boolean): string {
-  const unique = [...new Map(notes.map((n) => [`${n.kind}:${n.text}`, n])).values()];
-  if (unique.length === 0) return '';
-  const ordered = [...unique.filter((n) => n.kind === 'rejected'), ...unique.filter((n) => n.kind !== 'rejected')];
-  const head = 'teamlink 补发结果（你之前暂存的消息）：';
-  const tail = hint && ordered[0].kind === 'rejected' ? '被退回的：按原因改写后重发，或者告诉你的用户。' : '';
-  const more = (n: number) => `（另有 ${n} 条没列出，被退回的原件在 ${FAILED_DIR}/）`;
-  const size = (lines: string[]) => Buffer.byteLength([head, ...lines, tail].filter(Boolean).join('\n'));
-  const lines: string[] = [];
-  for (let i = 0; i < ordered.length; i++) {
-    const line = `- ${excerpt(ordered[i].text, 200)}`;
-    const rest = ordered.length - i - 1;
-    if (size([...lines, line, ...(rest > 0 ? [more(rest)] : [])]) > NOTES_MAX_BYTES) {
-      lines.push(more(ordered.length - i));
-      break;
-    }
-    lines.push(line);
-  }
-  return [head, ...lines, tail].filter(Boolean).join('\n');
+  return core('hook', { action: 'notes', notes, hint });
 }
 
 // —— 补发 ——
@@ -103,6 +103,8 @@ export const REJECTED = new Set([400, 403, 404, 413, 422]);
 
 /** 发件箱里存的就是发给 /api/v2/notices 的请求体（旧版本存的也照发，服务器认得）。 */
 interface Payload {
+  _local?: QueueOwner;
+  repoId?: unknown;
   type?: unknown;
   summary?: unknown;
   replyTo?: unknown;
@@ -170,6 +172,7 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
     // 这一轮服务器回过话：之后再超时，不算连不上
     let answered = false;
     let sent = 0;
+    let deferred = '';
     for (const name of names) {
       const left = deadline - Date.now();
       if (left < 50) break; // 时间用完了，剩下的下次再发
@@ -190,9 +193,22 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
         payload = { ...payload, clientId: randomUUID() };
         writeAtomic(path, JSON.stringify(payload));
       }
+      const { _local, ...body } = payload;
+      const owner = queueOwner(cfg, identity);
+      const decide = (fields: object) => core<{ state: 'hold' | 'rejected' | 'sent' | 'deferred'; text: string }>('outgoing', {
+        action: 'retry', payload: { type: body.type, summary: body.summary, replyTo: body.replyTo }, ...fields,
+      });
+      // Older files lack a scope. Never sign a newer file as another member
+      // or forward local routing metadata over HTTP.
+      if ((_local !== undefined && (_local?.memberId !== owner.memberId || _local?.server !== owner.server || _local?.repoId !== owner.repoId)) ||
+          (typeof body.repoId === 'string' && body.repoId !== cfg.repoId)) {
+        // A different scope may be temporary. Keep its original in place;
+        // never expose its contents to the current member, even in an error.
+        deferred ||= decide({ mismatch: true }).text;
+        continue;
+      }
       const type = typeOf(payload);
       const summary = typeof payload.summary === 'string' ? payload.summary : '';
-      const what = `暂存的${LABEL[type]}「${excerpt(summary, 40)}」`;
       const mark = (state: 'sent' | 'rejected', reason?: string) => {
         if (type !== 'answer') return;
         try {
@@ -203,7 +219,7 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
       };
       let res: SendResponse;
       try {
-        res = await call(cfg.server, identity, 'send', payload, left);
+        res = await call(cfg.server, identity, 'send', body, left);
       } catch (e) {
         if (e instanceof NetworkError) {
           if (!answered) result.networkError = e.message;
@@ -212,24 +228,27 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
         answered = true;
         const status = e instanceof ClientError ? e.status : 0;
         const reason = reasonText(e instanceof Error ? e.message : String(e));
-        if (REJECTED.has(status)) {
+        const decision = decide({ status, reason });
+        if (decision.state === 'rejected') {
           moveToFailed(root, name);
           mark('rejected', reason);
-          result.notes.push({ kind: 'rejected', text: `${what}被退回，对方没有收到：${excerpt(reason, 60)}` });
+          result.notes.push({ kind: 'rejected', text: decision.text });
           continue;
         }
         result.stopped = `补发 ${name} 时服务器返回 ${status || '错误'}：${reason}`;
         result.status = status;
-        result.reason = `服务器返回 ${status || '错误'}：${excerpt(reason, 80)}`;
+        result.reason = decision.text;
         break;
       }
       answered = true;
+      const decision = decide({ response: timedResponse(res) });
+      if (decision.state !== 'sent') break;
       sent++;
       rmSync(path, { force: true });
       mark('sent');
-      const offline = Array.isArray(res.presence) && res.presence.some((p) => !p.online);
-      if (offline && Array.isArray(res.recipients)) result.notes.push({ kind: 'offline', text: `${what}${sentText(type, res)}` });
+      if (decision.text) result.notes.push({ kind: 'offline', text: decision.text });
     }
+    if (deferred && !result.stopped && !result.networkError) result.stopped = deferred;
     // 还拿着补发的锁时记账：并行的 hook 不会把已经恢复的旧故障写回去
     if (stateDir) quietly(() => noteRound(stateDir, result, sent, readdirSync(dir).filter((f) => f.endsWith('.json')).length));
   } finally {

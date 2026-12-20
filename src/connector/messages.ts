@@ -1,29 +1,29 @@
 // 消息、问答和团队事实的命令。只负责把终端参数转换成用例调用，以及呈现结果。
 
 import { parseArgs } from 'node:util';
-import { parseBasis, type Basis, type NoticeItem } from '../shared/protocol.ts';
-import { parse, parseClaim, replyBasis, takeFlag, takeOption, takeWait, USAGE_OF } from './arguments.ts';
+import { flow } from '../runtime/bridge.ts';
+import type { NoticeItem } from '../shared/protocol.ts';
+import { parse, USAGE_OF } from './arguments.ts';
 import { call, ClientError, NetworkError } from './client.ts';
-import { identityFor, readRepoConfig, REPO_CONFIG, repoRoot, type Identity, type RepoConfig } from './config.ts';
+import { identityFor, readRepoConfig, REPO_CONFIG, repoRoot, worktree, type Worktree, type Identity, type RepoConfig } from './config.ts';
 import { factLine, FACTS_DIR, recordFact, relatedFacts, searchFacts } from './facts.ts';
-import { confirmAnswers, send, sendNotice, waitForAnswer } from './notify.ts';
+import { confirmAnswers, pollPort, sendPort } from './notify.ts';
 import { originOf } from './origin.ts';
 import { findItem, latestBatches, NOTICES_FILE, RECEIVED_FILE } from './received.ts';
 
-interface Ctx {
-  root: string;
+interface Ctx extends Worktree {
   cfg: RepoConfig;
   identity: Identity;
 }
 
 function context(cwd: string): Ctx {
-  const root = repoRoot(cwd);
-  if (!root) throw new Error('当前目录不在 git 仓库里');
-  const cfg = readRepoConfig(root);
+  const tree = worktree(cwd);
+  if (!tree) throw new Error('当前目录不在 git 仓库里');
+  const cfg = readRepoConfig(tree.root);
   if (!cfg) throw new Error(`仓库根目录没有 ${REPO_CONFIG}，先运行 teamlink link`);
   const identity = identityFor(cfg.server);
   if (!identity) throw new Error(`本机还没有加入 ${cfg.server}，先运行 teamlink setup`);
-  return { root, cfg, identity };
+  return { ...tree, cfg, identity };
 }
 
 /**
@@ -47,128 +47,69 @@ export async function runMessage(
   cmd: 'notify' | 'ask' | 'reply' | 'fact' | 'facts' | 'inbox',
   rest: string[], cwd: string, out: (s: string) => void, flushed: () => Promise<void>,
 ): Promise<number> {
-  switch (cmd) {
-    case 'notify': {
-      const { values } = parse(cmd, () =>
-        parseArgs({
-          args: rest,
-          options: {
-            to: { type: 'string', multiple: true, default: [] },
-            summary: { type: 'string', default: '' },
-            claim: { type: 'string', multiple: true, default: [] },
-            // 照收、忽略：旧的 AGENTS.md 让 AI 写 --type interface_change 这类
-            type: { type: 'string' },
-          },
-        }),
-      );
-      const { root, cfg, identity } = context(cwd);
-      out(await sendNotice(root, cfg, identity, { type: 'message', summary: values.summary, claims: values.claim.map(parseClaim), to: values.to }));
-      return 0;
-    }
-
-    case 'ask': {
-      const waited = takeWait(rest);
-      const { on: anyway, args } = takeFlag(waited.args, 'anyway');
-      const { waitSeconds } = waited;
-      const [target, ...words] = args;
-      const text = words.join(' ').trim();
-      if (!target || !text) throw new Error(`用法：${USAGE_OF[cmd]}`);
-      const { root, cfg, identity } = context(cwd);
-      // 先查团队事实：已经有答案的，不必打断队友。拿不准时（它答不了这个问题、或者要确认它还对不对）加 --anyway 照样问
-      const known = anyway ? [] : relatedFacts(root, text);
-      if (known.length > 0) {
-        out(
-          [
-            `没有发出：团队事实里已经有相关的记录，先看能不能直接用（全文在对应的文件里）：`,
-            ...known.map((f) => `${factLine(f)}\n    ${f.file}`),
-            `它答不了你的问题、或者你要确认它现在还对，加 --anyway 再问：teamlink ask ${target} "…" --anyway`,
-          ].join('\n'),
-        );
-        return 0;
-      }
-      const sent = await send(root, cfg, identity, { type: 'question', summary: text, claims: [], to: [target] });
-      // 只在提问真的发出去了、对方又在线时等：暂存进发件箱的（沙箱里连不上服务器）、对方不在线的，回执里已经说了什么时候能收到
-      const online = sent.response?.presence?.some((p) => p.online) ?? false;
-      if (waitSeconds === 0 || !sent.response || !online) {
-        out(sent.text);
-        return 0;
-      }
-      out(`${sent.text}正在等回答（最多 ${waitSeconds} 秒）……`);
-      const got = await waitForAnswer(root, cfg, identity, sent.response.id, sent.response.recipients[0] ?? target, waitSeconds * 1000);
-      out(got.text);
-      if (got.ids.length > 0) {
-        // 打印出去了才向服务器确认：命令在这之前被杀、确认没带到，回答会由 hook 再送一次，不会丢
-        await flushed();
-        await confirmAnswers(cfg, identity, got.ids);
-      }
-      return 0;
-    }
-
-    case 'reply': {
-      const { value, args } = takeOption(rest, 'basis', USAGE_OF.reply);
-      const [target, ...words] = args;
-      const text = words.join(' ').trim();
-      if (!target || !text) throw new Error(`用法：${USAGE_OF[cmd]}`);
-      const via = originOf();
-      const basis = replyBasis(value, via);
-      const { root, cfg, identity } = context(cwd);
-      out(await sendNotice(root, cfg, identity, { type: 'answer', summary: text, claims: [], to: [], replyTo: target, via, basis }));
-      return 0;
-    }
-
-    case 'fact': {
-      const from = takeOption(rest, 'from', USAGE_OF.fact);
-      const basisOpt = takeOption(from.args, 'basis', USAGE_OF.fact);
-      const [title, ...words] = basisOpt.args;
-      if (!title) throw new Error(`用法：${USAGE_OF.fact}`);
-      let basis: Basis | undefined;
-      if (basisOpt.value !== undefined) {
-        const b = parseBasis(basisOpt.value);
-        if (!b) throw new Error(`--basis 只能是 本人确认、查证过，收到：${basisOpt.value}\n用法：${USAGE_OF.fact}`);
-        basis = b;
-      }
-      const { root, cfg, identity } = context(cwd);
-      const source = from.value ? await sourceOf(root, cfg, identity, from.value.trim()) : null;
-      const r = recordFact(root, { title, body: words.join(' '), from: source, basis, recorder: identity.name });
-      const where = `${r.fact.file}（依据：${r.fact.basis}，来源：${r.fact.source.split('，')[0]}）`;
-      if (r.action === 'unchanged') out(`团队事实里已经有这一条，内容一样，没有改动：${where}`);
-      else {
-        out(r.action === 'created' ? `已记进团队事实：${where}` : `已更正团队事实：${where}，原来的内容挪到了“以前”`);
-        out('跟着你的改动一起提交；合并以后，队友的 AI 问之前会先查到它。');
-      }
-      return 0;
-    }
-
-    case 'facts': {
-      const root = repoRoot(cwd);
-      if (!root) throw new Error('当前目录不在 git 仓库里');
-      const { exact, facts } = searchFacts(root, rest);
-      if (facts.length === 0) {
-        out(
-          rest.length > 0
-            ? `团队事实（${FACTS_DIR}/）里没有和「${rest.join(' ')}」相关的记录。只有队友知道的，用 teamlink ask 问。`
-            : `还没有团队事实（${FACTS_DIR}/）。收到本人确认、查证过的长期有效的事实时，用 teamlink fact "主题" --from 通知号 记下来。`,
-        );
-        return 0;
-      }
-      const head = rest.length === 0 ? `团队事实（${FACTS_DIR}/，共 ${facts.length} 条）：` : exact ? `团队事实里含「${rest.join(' ')}」的：` : `团队事实里没有含「${rest.join(' ')}」的，可能相关的：`;
-      out([head, ...facts.map(factLine), `全文在 ${FACTS_DIR}/<主题>.md。`].join('\n'));
-      return 0;
-    }
-
-    case 'inbox': {
-      const { values } = parse(cmd, () => parseArgs({ args: rest, options: { all: { type: 'boolean' } } }));
-      const { root, cfg, identity } = context(cwd);
-      const q = { repoId: cfg.repoId, ...(values.all ? { all: '1' } : {}) };
-      try {
-        out((await call(cfg.server, identity, 'inbox', q, 8000)).text);
-      } catch (e) {
-        if (!(e instanceof NetworkError)) throw e;
-        const batches = latestBatches(root, 2);
-        out(`连不上服务器（在 AI 工具的沙箱里这很正常）。消息由 hook 自动送到，已送到的全文在 ${RECEIVED_FILE}。`);
-        out(batches.length > 0 ? `以下是最新的 ${batches.length} 批：\n\n${batches.join('\n\n---\n\n')}` : '还没有收到过消息。');
-      }
-      return 0;
-    }
+  // Node handles the platform's argument grammar. Rattle owns the command
+  // sequence, including ask/--wait, reply attribution and fact selection.
+  let fields: object = {};
+  if (cmd === 'notify') {
+    fields = parse(cmd, () => parseArgs({ args: rest, options: {
+      to: { type: 'string', multiple: true, default: [] },
+      summary: { type: 'string', default: '' },
+      claim: { type: 'string', multiple: true, default: [] },
+      type: { type: 'string' }, // old hook instructions used --type
+    } }).values);
+  } else if (cmd === 'inbox') {
+    fields = parse(cmd, () => parseArgs({ args: rest, options: { all: { type: 'boolean' } } }).values);
   }
+  let current: Ctx | undefined;
+  let sending: ReturnType<typeof sendPort> | undefined;
+  let waiting: ReturnType<typeof pollPort> | undefined;
+  const via = originOf();
+  await flow('command', { ...fields, args: rest, action: cmd, via, dir: FACTS_DIR, received: RECEIVED_FILE, usage: USAGE_OF[cmd] },
+    async (effect, value) => {
+      if (effect === 'print' && typeof value === 'string') return out(value);
+      if (effect === 'facts' && cmd === 'facts') {
+        const root = repoRoot(cwd);
+        if (!root) throw new Error('当前目录不在 git 仓库里');
+        const { exact, facts } = searchFacts(root, rest);
+        return { exact, lines: facts.map(factLine) };
+      }
+      const { root, cfg, identity } = current ??= context(cwd);
+      if (effect === 'known' && cmd === 'ask') {
+        return relatedFacts(root, value).map(f => ({ line: factLine(f), file: f.file }));
+      }
+      if (['snapshot', 'publish', 'enqueue'].includes(effect) && (cmd === 'notify' || cmd === 'ask' || cmd === 'reply')) {
+        const expected = ({ notify: 'message', ask: 'question', reply: 'answer' } as const)[cmd];
+        sending ??= sendPort(root, cfg, identity, expected, via, current);
+        return sending.handle(effect, value);
+      }
+      const sentId = sending?.response?.id;
+      if (effect === 'poll' && cmd === 'ask' && sentId && value.id === sentId && value.ms > 0 && value.ms <= 3600000) {
+        waiting ??= pollPort(root, cfg, identity, sentId, value.ms);
+        return waiting.poll(value);
+      }
+      const toAck = waiting?.received;
+      if (effect === 'confirm' && cmd === 'ask' && toAck && JSON.stringify(value) === JSON.stringify(toAck)) {
+        await flushed();
+        await confirmAnswers(cfg, identity, toAck);
+        waiting = undefined;
+        return;
+      }
+      if (effect === 'record' && cmd === 'fact') {
+        const from = value.from ? await sourceOf(root, cfg, identity, value.from) : null;
+        const r = recordFact(root, { title: value.title, body: value.body, from, basis: value.basis ?? undefined, recorder: identity.name });
+        return { action: r.action, file: r.fact.file, basis: r.fact.basis, source: r.fact.source };
+      }
+      if (effect === 'inbox' && cmd === 'inbox') {
+        try {
+          const q = { repoId: cfg.repoId, ...(value ? { all: '1' } : {}) };
+          out((await call(cfg.server, identity, 'inbox', q, 8000)).text);
+          return { printed: true };
+        } catch (e) {
+          if (!(e instanceof NetworkError)) throw e;
+          return { batches: latestBatches(root, 2) };
+        }
+      }
+      throw new Error('该命令不支持请求的操作');
+    });
+  return 0;
 }

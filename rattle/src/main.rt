@@ -1,0 +1,78 @@
+//! TeamLink domain process. One request at a time; no sockets, files or keys.
+#![dialect(Rust)]
+
+macro_rules! obj {
+    ($($key:literal : $value:expr),* $(,)?) => {
+        crate::value::V::Map(vec![$(($key.to_string(), crate::value::V::from($value))),*])
+    }
+}
+
+mod value;
+mod service;
+mod hook;
+mod outgoing;
+mod facts;
+mod command;
+mod knowledge;
+mod delivery;
+mod render;
+mod message;
+use value::V;
+use std::io::{self, BufRead, Write};
+
+pub struct Fault { status: i32, message: String }
+pub type Outcome = Result<V, Fault>;
+
+pub fn fail(status: i32, message: impl Into<String>) -> Fault {
+    Fault { status, message: message.into() }
+}
+
+fn read() -> Option<Outcome> {
+    let mut buf = String::new();
+    let size = io::stdin().lock().read_line(&mut buf).ok()?;
+    if size == 0 || size > 64 * 1024 * 1024 { return None; }
+    Some(value::decode(buf.trim_end()).ok_or_else(|| fail(400, "内部数据格式或嵌套层数超出限制")))
+}
+
+fn emit(value: V) {
+    println!("{}", value.encode());
+    if io::stdout().flush().is_err() { std::process::exit(1); }
+}
+
+// The host gives each request only its own named effects. Failure is returned
+// to the caller, not turned into success by retrying a non-idempotent write.
+pub fn effect(name: &str, input: V) -> Outcome {
+    emit(obj!("effect": name, "input": input));
+    let v = read().ok_or_else(|| fail(500, "I/O channel closed"))??;
+    if v.has("error") {
+        return Err(fail(v.n("status") as i32, v.s("error")));
+    }
+    if !v.has("value") { return Err(fail(500, "invalid I/O response")); }
+    Ok(v.get("value").clone())
+}
+
+fn dispatch(op: &str, input: &V) -> Outcome {
+    match op {
+        "delivery" => delivery::run(input),
+        "knowledge" => knowledge::run(input),
+        "command" => command::run(input),
+        "facts" => facts::run(input),
+        "outgoing" => outgoing::run(input),
+        "hook" => hook::run(input),
+        "service" => service::run(input),
+        "version" => Ok(obj!("core":"teamlink", "abi":1)),
+        "render" => render::run(input),
+        "message" => message::run(input),
+        "echo" => Ok(input.clone()),
+        _ => Err(fail(400, "unknown operation")),
+    }
+}
+
+fn main() {
+    while let Some(request) = read() {
+        match request.and_then(|v| dispatch(v.s("op"), v.get("input"))) {
+            Ok(result) => emit(obj!("value": result)),
+            Err(e) => emit(obj!("error": e.message, "status":e.status)),
+        }
+    }
+}

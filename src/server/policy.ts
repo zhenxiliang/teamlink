@@ -1,6 +1,7 @@
 // 团队策略存在数据目录的 policy.json：管理员用 teamlink-server policy 修改，每次请求时读，改了立即生效。
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeAtomic } from '../shared/files.ts';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_POLICY, type Policy } from '../shared/rules.ts';
 
@@ -14,5 +15,5 @@ export function loadPolicy(dataDir: string): Policy {
 }
 
 export function savePolicy(dataDir: string, policy: Policy): void {
-  writeFileSync(join(dataDir, 'policy.json'), JSON.stringify({ allowDomains: policy.allowDomains }, null, 2) + '\n');
+  writeAtomic(join(dataDir, 'policy.json'), JSON.stringify({ allowDomains: policy.allowDomains }, null, 2) + '\n');
 }

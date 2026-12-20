@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -17,10 +20,17 @@ jobs:
         with:
           # 版本握手的测试要用到历史里的旧提交
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      - if: runner.os == 'macOS'
+        run: tools/rattle-mac --prepare
+      - if: runner.os == 'Linux'
+        run: tools/prepare-linux.sh --prepare
+      - run: npm run build
       - run: npm run typecheck
       - run: npm test
+      - run: npm run test:compat

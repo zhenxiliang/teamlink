@@ -13,6 +13,9 @@
     "node": ">=23.6"
   },
   "scripts": {
+    "build": "node tools/build.mjs",
+    "check:core": "node bin/check-core.js",
+    "test:compat": "node tools/compatibility.mjs",
     "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
     "server": "node bin/teamlink-server.js start",
     "typecheck": "tsc -p ."

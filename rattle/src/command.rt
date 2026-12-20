@@ -1,0 +1,198 @@
+//! Command semantics. The I/O adapter never sends a private key or git
+//! working tree here. Printing is an effect: acknowledge only after it drains.
+use crate::{effect, fail, render::space, Fault, Outcome, V};
+
+pub fn basis(word: &str) -> V {
+    let normalized = word.trim_matches(space).to_lowercase();
+    match normalized.as_str() {
+        "confirmed" | "user" | "本人确认" | "确认" | "用户说的" | "用户确认" | "本人说的" => V::from("confirmed"),
+        "checked" | "查证过" | "查过" | "查证" | "本机查到的" | "查到的" => V::from("checked"),
+        "guess" | "推测" | "猜的" | "猜测" => V::from("guess"),
+        _ => V::Null,
+    }
+}
+
+fn reply_basis(word: &V, via: &str, usage: &str) -> Outcome {
+    if word.nil() {
+        if via == "person" { return Ok(V::Null); }
+        return Err(fail(400, format!("回答要写明依据：加 --basis 本人确认、查证过、推测 之一。本人确认＝你的用户亲口说的，查证过＝你在本机或系统里查到的，推测＝你猜的。只有你的用户知道的，先在对话里问他，不要替他猜。\n用法：{usage}")));
+    }
+    let value = basis(word.str());
+    if value.nil() {
+        return Err(fail(400, format!("--basis 只能是 本人确认、查证过、推测，收到：{}\n用法：{usage}", word.str())));
+    }
+    Ok(value)
+}
+
+fn claim(text: &str) -> Outcome {
+    let bad = || fail(400, format!("--claim 格式应为 文件#符号:变更类型，收到：{text}"));
+    let (file, rest) = text.split_once('#').ok_or_else(bad)?;
+    let (symbol, change) = rest.rsplit_once(':').ok_or_else(bad)?;
+    if file.is_empty() || symbol.is_empty() { return Err(bad()); }
+    if !matches!(change, "added" | "removed" | "signature_changed" | "behavior_changed") {
+        return Err(fail(400, format!("变更类型必须是 added、removed、signature_changed、behavior_changed 之一，收到：{change}")));
+    }
+    Ok(obj!("file":file, "symbol":symbol, "change":change))
+}
+
+fn wait(args: &[V], usage: &str) -> Outcome {
+    let mut seconds: i64 = 0;
+    let mut rest = Vec::new();
+    for arg in args {
+        if arg.str() == "--wait" { seconds = 90; }
+        else if let Some(raw) = arg.str().strip_prefix("--wait=") {
+            seconds = raw.trim_matches(space).parse::<i64>().unwrap_or(0);
+            if !(1..=3600).contains(&seconds) {
+                return Err(fail(400, format!("--wait 的秒数要是 1 到 3600 之间的整数，收到：{raw}\n用法：{usage}")));
+            }
+        } else { rest.push(arg.clone()); }
+    }
+    Ok(obj!("args":rest, "waitSeconds":seconds))
+}
+
+fn option(args: &[V], name: &str, usage: &str) -> Outcome {
+    let prefix = format!("--{name}");
+    let with_eq = format!("--{name}=");
+    let mut rest = Vec::new();
+    let mut found = V::Null;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let value = if arg.str() == prefix {
+            iter.next().map(V::str).unwrap_or("")
+        } else if let Some(value) = arg.str().strip_prefix(with_eq.as_str()) {
+            value
+        } else {
+            rest.push(arg.clone());
+            continue;
+        };
+        if value.trim_matches(space).is_empty() {
+            return Err(fail(400, format!("--{name} 后面要写值\n用法：{usage}")));
+        }
+        found = V::from(value);
+    }
+    Ok(obj!("args":rest, "value":found))
+}
+
+fn target<'a>(args: &'a [V], usage: &str) -> Result<(&'a str, String), Fault> {
+    let who = args.first().map(V::str).unwrap_or("");
+    let body = args.iter().skip(1).map(V::str).collect::<Vec<_>>().join(" ");
+    let text = body.trim_matches(space);
+    if who.is_empty() || text.is_empty() { return Err(fail(400, format!("用法：{usage}"))); }
+    Ok((who, text.to_string()))
+}
+
+fn print(line: &str) -> Outcome { effect("print", V::from(line)) }
+
+fn ask(x: &V) -> Outcome {
+    let opts = wait(x.a("args"), x.s("usage"))?;
+    let seconds = opts.n("waitSeconds");
+    let args: Vec<V> = opts.a("args").iter().filter(|v| v.str() != "--anyway").cloned().collect();
+    let (who, text) = target(&args, x.s("usage"))?;
+    if args.len() == opts.a("args").len() {
+        let facts = effect("known", V::from(&text))?;
+        if !facts.list().is_empty() {
+            let mut lines = vec!["没有发出：团队事实里已经有相关的记录，先看能不能直接用（全文在对应的文件里）：".to_string()];
+            for f in facts.list() { lines.push(format!("{}\n    {}", f.s("line"), f.s("file"))); }
+            lines.push(format!("它答不了你的问题、或者你要确认它现在还对，加 --anyway 再问：teamlink ask {who} \"…\" --anyway"));
+            return print(&lines.join("\n"));
+        }
+    }
+    let sent = crate::outgoing::send(obj!("type":"question", "summary":text, "to":vec![V::from(who)], "claims":V::List(vec![])))?;
+    let receipt = sent.get("response");
+    if seconds == 0 || receipt.nil() || !receipt.a("presence").iter().any(|v| v.b("online")) {
+        return print(sent.s("text"));
+    }
+    print(&format!("{}正在等回答（最多 {seconds} 秒）……", sent.s("text")))?;
+    let recipient = receipt.get("recipients").at(0);
+    let got = crate::outgoing::wait(receipt.s("id"), if recipient.nil() { who } else { recipient.str() }, seconds*1000)?;
+    print(got.s("text"))?;
+    if !got.a("ids").is_empty() {
+        effect("confirm", got.get("ids").clone())?;
+    }
+    Ok(V::Null)
+}
+
+fn reply(x: &V) -> Outcome {
+    let opts = option(x.a("args"), "basis", x.s("usage"))?;
+    let (who, text) = target(opts.a("args"), x.s("usage"))?;
+    let why = reply_basis(opts.get("value"), x.s("via"), x.s("usage"))?;
+    let sent = crate::outgoing::send(obj!("type":"answer", "summary":text, "replyTo":who, "via":x.s("via"),
+        "basis":why, "to":V::List(vec![]), "claims":V::List(vec![])))?;
+    print(sent.s("text"))
+}
+
+fn fact(x: &V) -> Outcome {
+    let usage = x.s("usage");
+    let from = option(x.a("args"), "from", usage)?;
+    let opts = option(from.a("args"), "basis", usage)?;
+    let title = opts.get("args").at(0).str();
+    if title.is_empty() { return Err(fail(400, format!("用法：{usage}"))); }
+    let why = basis(opts.s("value"));
+    if !opts.get("value").nil() && why.nil() {
+        return Err(fail(400, format!("--basis 只能是 本人确认、查证过，收到：{}\n用法：{usage}", opts.s("value"))));
+    }
+    let body = opts.a("args").iter().skip(1).map(V::str).collect::<Vec<_>>().join(" ");
+    let r = effect("record", obj!("title":title, "body":body, "basis":why, "from":from.s("value").trim_matches(space)))?;
+    let location = format!("{}（依据：{}，来源：{}）", r.s("file"), r.s("basis"), r.s("source").split('，').next().unwrap_or(""));
+    match r.s("action") {
+        "unchanged" => return print(&format!("团队事实里已经有这一条，内容一样，没有改动：{location}")),
+        "created" => { print(&format!("已记进团队事实：{location}"))?; }
+        "updated" => { print(&format!("已更正团队事实：{location}，原来的内容挪到了“以前”"))?; }
+        _ => return Err(fail(500, "团队事实写入失败")),
+    }
+    print("跟着你的改动一起提交；合并以后，队友的 AI 问之前会先查到它。")
+}
+
+fn facts(x: &V) -> Outcome {
+    let result = effect("facts", x.get("args").clone())?;
+    let lines = result.a("lines");
+    let query = x.a("args").iter().map(V::str).collect::<Vec<_>>().join(" ");
+    let dir = x.s("dir");
+    let all = x.a("args").is_empty();
+    if lines.is_empty() {
+        let empty = if all {
+            format!("还没有团队事实（{dir}/）。收到本人确认、查证过的长期有效的事实时，用 teamlink fact \"主题\" --from 通知号 记下来。")
+        } else {
+            format!("团队事实（{dir}/）里没有和「{query}」相关的记录。只有队友知道的，用 teamlink ask 问。")
+        };
+        return print(&empty);
+    }
+    let head = if all { format!("团队事实（{dir}/，共 {} 条）：", lines.len()) }
+        else if result.b("exact") { format!("团队事实里含「{query}」的：") }
+        else { format!("团队事实里没有含「{query}」的，可能相关的：") };
+    let text = lines.iter().map(V::str).collect::<Vec<_>>().join("\n");
+    print(&format!("{head}\n{text}\n全文在 {dir}/<主题>.md。"))
+}
+
+fn inbox(x: &V) -> Outcome {
+    // Keep full unbounded inbox content in the I/O adapter.
+    let result = effect("inbox", V::from(x.b("all")))?;
+    if result.b("printed") { return Ok(V::Null); }
+    print(&format!("连不上服务器（在 AI 工具的沙箱里这很正常）。消息由 hook 自动送到，已送到的全文在 {}。", x.s("received")))?;
+    let batches = result.a("batches");
+    if batches.is_empty() { return print("还没有收到过消息。"); }
+    let body = batches.iter().map(V::str).collect::<Vec<_>>().join("\n\n---\n\n");
+    print(&format!("以下是最新的 {} 批：\n\n{body}", batches.len()))
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "claim" => claim(x.s("text")),
+        "basis" => Ok(basis(x.s("word"))),
+        "replyBasis" => reply_basis(x.get("word"), x.s("via"), x.s("usage")),
+        "wait" => wait(x.a("args"), x.s("usage")),
+        "option" => option(x.a("args"), x.s("name"), x.s("usage")),
+        "notify" => {
+            let mut claims = Vec::new();
+            for c in x.a("claim") { claims.push(claim(c.str())?); }
+            let sent = crate::outgoing::send(obj!("type":"message", "summary":x.s("summary"), "to":x.get("to"), "claims":claims))?;
+            print(sent.s("text"))
+        }
+        "ask" => ask(x),
+        "reply" => reply(x),
+        "fact" => fact(x),
+        "facts" => facts(x),
+        "inbox" => inbox(x),
+        _ => Err(fail(400, "unknown command")),
+    }
+}

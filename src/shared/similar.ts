@@ -42,3 +42,13 @@ export function similarity(a: string | Set<string>, b: string | Set<string>): nu
   for (const g of x) if (y.has(g)) n++;
   return (2 * n) / (x.size + y.size);
 }
+
+/** 每次检索一个词表，同一特征只发送局部编号，不传事实、提问或成员原文。 */
+export function vocabulary() {
+  const words = new Map<string, number>();
+  return (text: string) => Array.from(grams(text), word => {
+    let id = words.get(word);
+    if (id === undefined) { id = words.size; words.set(word, id); }
+    return id;
+  });
+}

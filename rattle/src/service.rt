@@ -1,0 +1,104 @@
+//! Signed v2 protocol rules and membership decisions. Device keys, invite
+//! codes, HTTP headers and their validity checks stay in the I/O adapter.
+use crate::{fail, render, Outcome, V};
+
+// Historical session lengths count JavaScript UTF-16 code units.
+fn units(s: &str) -> usize { s.chars().map(|c| if (c as u32) > 65535 { 2 } else { 1 }).sum() }
+
+fn required(x: &V, key: &str) -> Outcome {
+    let field = x.get(key);
+    if field.nil() || (field.is_text() && field.str().is_empty()) {
+        return Err(fail(400, format!("缺少 {key}")));
+    }
+    if !field.is_text() { return Err(fail(400, format!("{key} 必须是字符串"))); }
+    Ok(field.clone())
+}
+
+fn session(x: &V) -> Outcome {
+    let tool = x.s("tool");
+    if !matches!(tool, "claude" | "codex") { return Err(fail(400, "tool 必须是 claude / codex")); }
+    let id = required(x, "sessionId")?;
+    if units(id.str()) > 256 { return Err(fail(400, "sessionId 太长")); }
+    Ok(obj!("tool":tool, "sessionId":id))
+}
+
+// An old connector omits acks. Explicit null or a malformed list is never
+// permission to mark a notice delivered before the client acknowledges it.
+fn acks(x: &V, mut out: V) -> Outcome {
+    if x.has("acks") {
+        let ids = x.get("acks");
+        if !ids.is_list() || ids.list().iter().any(|v| v.str().is_empty() || units(v.str()) > 64) {
+            return Err(fail(400, "acks 必须是通知号数组"));
+        }
+        out.set("acks", ids);
+    }
+    Ok(out)
+}
+
+fn send(x: &V) -> Outcome {
+    let repo = required(x, "repoId")?;
+    let key = match x.s("tool") {
+        "claude" | "codex" if !x.s("sessionId").is_empty() && units(x.s("sessionId")) <= 256 =>
+            V::from(format!("{}:{}", x.s("tool"), x.s("sessionId"))),
+        _ => V::Null, // legacy payloads could also call this "generic"
+    };
+    let to = x.get("to");
+    let names: Vec<_> = if to.is_text() { vec![to.clone()] }
+        else { to.list().iter().filter(|v| v.is_text()).cloned().collect() };
+    let reply = if x.s("replyTo").is_empty() { V::Null } else { x.get("replyTo").clone() };
+    let client = x.get("clientId");
+    if !client.nil() && !client.is_text() { return Err(fail(400, "clientId 格式不对")); }
+    let client = if client.str().is_empty() { V::Null } else { client.clone() };
+    Ok(obj!("repoId":repo, "sessionKey":key, "to":names, "replyTo":reply, "clientId":client))
+}
+
+fn join(x: &V) -> Outcome {
+    if x.b("bound") {
+        if !x.b("usable") || x.s("owner").is_empty() { return Err(fail(403, "邀请码无效、已用过或已过期")); }
+        let name = x.s("owner");
+        if name != x.s("name") {
+            return Err(fail(403, format!("这个邀请码是给 {name} 加设备用的，--name 要写 {name}")));
+        }
+        return Ok(V::from("device_added"));
+    }
+    if x.b("taken") {
+        let name = x.s("name");
+        return Err(fail(409, format!("成员名 {name} 已被占用（要给这个成员再加一台设备，请管理员运行 teamlink-server invite --for {name}）")));
+    }
+    if !x.b("usable") { return Err(fail(403, "邀请码无效、已用过或已过期")); }
+    Ok(V::from("member_joined"))
+}
+
+// Storage projects a bounded preview per (sender, repository) and a total,
+// rather than shipping every copy of every undelivered body across the pipe.
+fn missed(x: &V) -> String {
+    let mut lines = Vec::new();
+    let total = x.n("total");
+    for row in x.a("rows").iter().take(5) {
+        let mut names = row.a("names").iter().take(3).map(|v| render::flat(v.str())).collect::<Vec<_>>().join("、");
+        if row.n("recipients") > 3 { names.push_str(&format!(" 等 {} 人", row.n("recipients"))); }
+        let kind = match row.s("type") { "question" => "提问", "answer" => "回答", _ => "消息" };
+        lines.push(format!("- {} 发给 {names} 的{kind}：{}", row.s("date"), render::excerpt(row.s("summary"), 40)));
+    }
+    if total > 5 { lines.push(format!("另有 {} 条。", total - 5)); }
+    format!("你发的 {total} 条消息对方一直没有收到，已经删除（{}）。还需要的话换个方式告诉对方：\n{}", x.s("why"), lines.join("\n"))
+}
+
+pub fn run(x: &V) -> Outcome {
+    let data = x.get("data");
+    match x.s("action") {
+        "delivery" => {
+            let repo = required(data, "repoId")?;
+            let mut out = session(data)?;
+            out.set("repoId", repo);
+            acks(data, out)
+        }
+        "acks" => acks(data, V::Map(Vec::new())),
+        "end" => acks(data, session(data)?),
+        "send" => send(data),
+        "answers" => Ok(obj!("repoId":required(data, "repoId")?, "question":required(data, "question")?)),
+        "join" => join(data),
+        "missed" => Ok(V::from(missed(data))),
+        _ => Err(fail(400, "unknown service operation")),
+    }
+}

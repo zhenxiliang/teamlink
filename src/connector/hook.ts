@@ -4,13 +4,13 @@
 // 任何错误都吞掉、返回空输出（记进 $TEAMLINK_HOME/hook-errors.log）：协作平台出问题时不能卡住 AI 的正常工作。
 
 import { appendFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { ENDPOINTS, type DeliveryEndpoint, type RequestOf, type ResponseOf } from '../shared/endpoints.ts';
-import type { DeliveryResponse, NoticeType, Tool } from '../shared/protocol.ts';
-import { TOOLS } from '../shared/protocol.ts';
+import { flow } from '../runtime/bridge.ts';
+import type { DeliveryResponse, Tool } from '../shared/protocol.ts';
+import { MAX_ACKS, TOOLS } from '../shared/protocol.ts';
 import { call, ClientError, message, NetworkError } from './client.ts';
-import { git, identityFor, readRepoConfig, teamlinkHome, type Identity, type RepoConfig } from './config.ts';
-import { flushOutbox, renderNotes } from './outbox.ts';
+import { identityFor, readRepoConfig, teamlinkHome, worktree, type Identity, type RepoConfig } from './config.ts';
+import { flushOutbox } from './outbox.ts';
 import { saveItems, saveReceived } from './received.ts';
 import {
   backoffActive,
@@ -30,20 +30,14 @@ import {
   saveNotes,
   setBackoff,
   setStopMarker,
-  takeNotes,
+  claimNotes,
   type FlushNote,
   type PendingAcks,
 } from './state.ts';
 
 export type HookEvent = 'session-start' | 'prompt' | 'post-tool' | 'stop' | 'session-end';
 
-const EVENT_NAME: Record<HookEvent, string> = {
-  'session-start': 'SessionStart',
-  prompt: 'UserPromptSubmit',
-  'post-tool': 'PostToolUse',
-  stop: 'Stop',
-  'session-end': 'SessionEnd',
-};
+const EVENTS = new Set<HookEvent>(['session-start', 'prompt', 'post-tool', 'stop', 'session-end']);
 
 /** 每次 hook 的总时限，session-end 是 2 秒（Codex 给 SessionEnd 的上限是 3 秒）。每个请求的超时取剩下的时间。 */
 const LIMIT_MS = 3500;
@@ -63,7 +57,7 @@ interface HookInput {
 interface Ctx {
   event: HookEvent;
   tool: Tool;
-  data: HookInput;
+  commonDir: string;
   root: string;
   cfg: RepoConfig;
   identity: Identity;
@@ -83,6 +77,7 @@ interface Ctx {
 interface Outcome {
   output: string;
   after?: () => void | Promise<void>;
+  release?: () => void;
 }
 
 /** 排查用：设置 TEAMLINK_HOOK_LOG=文件路径 后，每次 hook 调用的开始和结束各记一行。 */
@@ -118,7 +113,12 @@ export async function runHook(event: HookEvent, tool: Tool, stdin: string, fallb
     logHookError(`${tool} ${event} ${fallbackCwd} ${message(e)}`);
   }
   // 等输出真的写出去了再记账：送达确认不能比输出先落地
-  if (outcome.output) await emit?.(outcome.output);
+  try {
+    if (outcome.output) await emit?.(outcome.output);
+  } catch (e) {
+    outcome.release?.();
+    throw e;
+  }
   try {
     await outcome.after?.();
   } catch (e) {
@@ -131,16 +131,15 @@ export async function runHook(event: HookEvent, tool: Tool, stdin: string, fallb
 
 async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: string, started: number): Promise<Outcome> {
   // 不认识的事件直接返回，不联网。包括旧版装的 PreToolUse 条目（hook pre-tool，没重装的仓库里还有）
-  if (!Object.hasOwn(EVENT_NAME, event) || !TOOLS.includes(tool)) return { output: '' };
+  if (!EVENTS.has(event) || !TOOLS.includes(tool)) return { output: '' };
   const parsed = (stdin.trim() ? JSON.parse(stdin) : {}) as unknown;
   const data = (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}) as HookInput;
   const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : fallbackCwd;
-  const loc = git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir'])?.split('\n');
-  if (!loc || loc.length < 2) return { output: '' }; // 不在 git 仓库里
-  const [root, gitDir] = loc;
+  const loc = worktree(cwd);
+  if (!loc) return { output: '' };
+  const { root, stateDir: dir, commonDir } = loc;
   const cfg = readRepoConfig(root);
   if (!cfg) return { output: '' }; // 这个仓库没接入 teamlink
-  const dir = join(gitDir, 'teamlink');
   const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
   if (!sessionId) {
     // 不能用占位的会话号：服务器按“工具:会话号”记会话，两个人都用同一个占位值就会撞上
@@ -156,7 +155,7 @@ async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: 
   const ctx: Ctx = {
     event,
     tool,
-    data,
+    commonDir,
     root,
     cfg,
     identity,
@@ -168,43 +167,74 @@ async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: 
     unsaved: [],
   };
 
-  switch (event) {
-    case 'session-start': {
-      safely(ctx, () => saveLastSession(dir, tool, sessionId));
-      if (!ctx.backoff) await flush(ctx);
-      return delivered(ctx, await deliver(ctx, 'start', ctx.backoff ? SHORT_MS : Infinity));
-    }
-    case 'prompt': {
-      // 新的一回合：收尾检查可以再拦一次。本地动作，退避期间也要做
-      safely(ctx, () => clearStopMarker(dir, tool, sessionId));
-      safely(ctx, () => saveLastSession(dir, tool, sessionId));
-      if (ctx.backoff) return delivered(ctx, null);
-      await flush(ctx);
-      return delivered(ctx, await deliver(ctx, 'activity'));
-    }
-    case 'post-tool': {
-      safely(ctx, () => saveLastSession(dir, tool, sessionId));
-      // 退避期间不联网，只交出已经存下的补发结果
-      if (ctx.backoff) return delivered(ctx, null);
-      await flush(ctx);
-      return delivered(ctx, await deliver(ctx, 'activity'));
-    }
-    case 'stop':
-      return stop(ctx);
-    case 'session-end': {
-      // 先清本地标记，再报下线（不受退避限制），用剩下的时间补发
-      safely(ctx, () => clearSession(dir, tool, sessionId));
-      safely(ctx, () => forgetLastSession(dir, tool, sessionId));
-      // 顺带回传确认：最后一批是收尾时交给 AI 的话，确认只能跟着这个请求走
-      const acks = readAcks(ctx);
-      if (await post(ctx, 'end', { tool, sessionId, acks: acks.ids })) safely(ctx, () => clearAcks(acks.files));
-      await flush(ctx);
-      // 被退回的留到下次开工交给 AI；只是告知的直接丢掉，不留到下一个会话
-      safely(ctx, () => keepRejected(dir, takeAll(ctx)));
+  return dispatch(ctx, data.stop_hook_active === true);
+}
+
+interface Plan { output?: string; block?: boolean; retain?: boolean }
+
+/** Rattle decides the order; this adapter exposes only the operations allowed
+ * for the original hook event. No URLs, command lines or paths from the pipe.
+ */
+async function dispatch(ctx: Ctx, active: boolean): Promise<Outcome> {
+  const { dir, tool, sessionId, event } = ctx;
+  let claim: ReturnType<typeof claimNotes> | undefined;
+  let batch: DeliveryResponse | null = null;
+  const release = () => { if (claim) safely(ctx, claim.release); };
+  const collect = () => {
+    safely(ctx, () => { claim ??= claimNotes(dir); });
+    return [...ctx.unsaved, ...(claim?.notes ?? [])];
+  };
+  const allowed = event === 'session-start' ? 'start' : event === 'stop' ? 'stopCheck' : event === 'session-end' ? null : 'activity';
+  const seen = new Set<string>();
+  try {
+    const plan = await flow<Plan>('hook', { action: 'event', event, active, backoff: ctx.backoff }, async (effect, arg) => {
+      if (seen.has(effect)) throw new Error('不重放 hook 动作');
+      seen.add(effect);
+      if (effect === 'flush') return flush(ctx);
+      if (effect === 'notes') return collect();
+      if (effect === 'blocked' && event === 'stop') return readStopMarker(dir, tool, sessionId) !== null;
+      if (effect === 'touch' && (allowed === 'activity' || allowed === 'start')) {
+        if (arg && event === 'prompt') safely(ctx, () => clearStopMarker(dir, tool, sessionId));
+        safely(ctx, () => saveLastSession(dir, tool, sessionId));
+        return;
+      }
+      if (effect === 'end' && event === 'session-end') {
+        safely(ctx, () => clearSession(dir, tool, sessionId));
+        safely(ctx, () => forgetLastSession(dir, tool, sessionId));
+        const acks = readAcks(ctx);
+        if (await post(ctx, 'end', { tool, sessionId, acks: acks.ids })) safely(ctx, () => clearAcks(acks.files));
+        return;
+      }
+      if (effect === 'acks' && event === 'stop') {
+        const acks = readAcks(ctx);
+        if (acks.ids.length && await post(ctx, 'acks', { acks: acks.ids }, SHORT_MS)) safely(ctx, () => clearAcks(acks.files));
+        return;
+      }
+      if (effect === 'deliver' && allowed && arg === allowed) {
+        batch = await deliver(ctx, allowed, ctx.backoff ? SHORT_MS : Infinity);
+        return batch && { text: batch.text, types: batch.types, hasMessages: batch.hasMessages };
+      }
+      throw new Error('hook 事件与操作不匹配');
+    }, ctx.deadline);
+    if (plan.retain) {
+      const remaining = collect();
+      keepRejected(dir, remaining);
+      claim?.commit();
       return { output: '' };
     }
+    if (batch && (batch as DeliveryResponse).hasMessages && !plan.output) throw new Error('缺少待输出的消息');
+    return {
+      output: plan.output ?? '', release,
+      after: async () => {
+        if (claim) safely(ctx, claim.commit);
+        if (plan.block && event === 'stop') safely(ctx, () => setStopMarker(dir, tool, sessionId));
+        await remember(ctx, batch);
+      },
+    };
+  } catch (e) {
+    release();
+    throw e;
   }
-  return { output: '' };
 }
 
 /** 能联网了：清掉退避标记。 */
@@ -263,17 +293,6 @@ async function flush(ctx: Ctx): Promise<void> {
   else if (r.stopped) logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} ${r.stopped}`);
 }
 
-/** 取走全部待交的补发结果（包括之前的 hook 存下的）。 */
-function takeAll(ctx: Ctx): FlushNote[] {
-  const notes = ctx.unsaved.splice(0);
-  try {
-    notes.push(...takeNotes(ctx.dir));
-  } catch (e) {
-    logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} 读补发结果失败：${message(e)}`);
-  }
-  return notes;
-}
-
 /** 已经输出给 AI、还没向服务器确认的通知号；读不了就当没有（服务器过一会儿会重发那一批）。 */
 function readAcks(ctx: Ctx): PendingAcks {
   try {
@@ -292,15 +311,6 @@ async function deliver(ctx: Ctx, endpoint: DeliveryEndpoint, capMs = Infinity): 
   return resp;
 }
 
-/** session-start、prompt、post-tool 的输出：补发结果在前，服务器的文字在后。 */
-function delivered(ctx: Ctx, resp: DeliveryResponse | null): Outcome {
-  const text = [renderNotes(takeAll(ctx), true), resp?.text ?? ''].filter(Boolean).join('\n\n');
-  return {
-    output: text ? JSON.stringify({ hookSpecificOutput: { hookEventName: EVENT_NAME[ctx.event], additionalContext: text } }) : '',
-    after: () => remember(ctx, resp),
-  };
-}
-
 /**
  * 输出之后的本地记账：先记送达确认（这批已经输出给 AI 了，之后的请求带给服务器）；缓存成员名单；
  * 送到了消息就存进 received.md（只有队友段、或者只有“已连接”那一句时不存）。
@@ -314,54 +324,13 @@ async function remember(ctx: Ctx, resp: DeliveryResponse | null): Promise<void> 
     } catch (e) {
       // 本地记不下（状态目录写不了）：当场向服务器确认，不然这一批会被一遍遍重发
       logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} 记送达确认失败，改成当场确认：${message(e)}`);
-      await post(ctx, 'acks', { acks: ids }, SHORT_MS);
+      const until = Date.now() + SHORT_MS;
+      for (let i = 0; i < ids.length; i += MAX_ACKS) {
+        if (!await post(ctx, 'acks', { acks: ids.slice(i, i + MAX_ACKS) }, until - Date.now())) break;
+      }
     }
   }
   if (Array.isArray(resp.members)) safely(ctx, () => saveMembers(ctx.dir, ctx.cfg.server, resp.members as string[]));
-  if (resp.hasMessages) safely(ctx, () => saveReceived(ctx.root, resp.messagesText ?? '', resp.ids?.length ?? 0));
-  if (Array.isArray(resp.items)) safely(ctx, () => saveItems(ctx.root, resp.items as unknown[]));
-}
-
-/** 收尾检查拦下时的结尾：按这批里有什么给出动作。 */
-function stopEnding(types: NoticeType[], rejected: boolean): string {
-  const todo: string[] = [];
-  if (types.includes('question')) todo.push('有提问，先 teamlink reply 再结束');
-  if (types.includes('answer')) todo.push('有回答，按回答落实');
-  if (types.includes('message')) todo.push('有消息，检查要不要据此调整当前的改动');
-  if (rejected) todo.push('有被退回的，按原因改写后重发，或者告诉你的用户');
-  return `结束之前：${todo.join('；')}。`;
-}
-
-/**
- * 收尾检查：先补发；被 Stop hook 拦下后的继续（stop_hook_active）或者本回合已经拦过，就什么都不输出。
- * 否则查一次服务器，有没送到的消息、或者有被退回的补发，就拦下一次（decision: block）。
- */
-async function stop(ctx: Ctx): Promise<Outcome> {
-  const { dir, tool, sessionId } = ctx;
-  if (!ctx.backoff) await flush(ctx);
-  // 本回合已经拦过：两种工具的标记都由 prompt hook（新的一回合）清掉
-  const blocked = readStopMarker(dir, tool, sessionId) !== null;
-  if (ctx.data.stop_hook_active === true || blocked) {
-    // 这次不能再输出，所以不取新消息；但拦下时交给 AI 的那一批要及时确认，不然会话就此闲着，服务器会以为没送到
-    const acks = readAcks(ctx);
-    if (acks.ids.length > 0 && !ctx.backoff && (await post(ctx, 'acks', { acks: acks.ids }, SHORT_MS))) safely(ctx, () => clearAcks(acks.files));
-    safely(ctx, () => keepRejected(dir, takeAll(ctx)));
-    return { output: '' };
-  }
-  const resp = await deliver(ctx, 'stopCheck', ctx.backoff ? SHORT_MS : Infinity);
-  const notes = takeAll(ctx);
-  const rejected = notes.some((n) => n.kind === 'rejected');
-  const batch = resp?.hasMessages ? resp : null;
-  // 没有消息、也没有被退回的：不拦。只是告知的补发结果直接丢掉，不留到下一个会话
-  if (!batch && !rejected) return { output: '', after: () => remember(ctx, resp) };
-  // types 和 ids 一一对应；万一没带，就按普通消息给结尾
-  const types: NoticeType[] = batch ? (Array.isArray(batch.types) && batch.types.length > 0 ? batch.types : ['message']) : [];
-  const reason = [renderNotes(notes, false), batch?.text ?? '', stopEnding(types, rejected)].filter(Boolean).join('\n\n');
-  return {
-    output: JSON.stringify({ decision: 'block', reason }),
-    after: async () => {
-      safely(ctx, () => setStopMarker(dir, tool, sessionId));
-      await remember(ctx, resp);
-    },
-  };
+  if (resp.hasMessages) safely(ctx, () => saveReceived(ctx.root, resp.messagesText ?? '', resp.ids?.length ?? 0, new Date(), ctx.commonDir));
+  if (Array.isArray(resp.items)) safely(ctx, () => saveItems(ctx.root, resp.items as unknown[], ctx.commonDir));
 }

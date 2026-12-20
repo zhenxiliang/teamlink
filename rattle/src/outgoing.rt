@@ -1,0 +1,131 @@
+//! One send state machine for the terminal and the connector library.
+//! The host owns credentials, UUIDs, files, signatures and the wall clock.
+use crate::{effect, fail, message, render, Outcome, V};
+
+fn offline(kind: &str, p: &V) -> String {
+    let name = render::flat(p.s("name"));
+    match kind {
+        "answer" => format!("提问的 {name} 已下线，他下次开工时会收到。"),
+        "question" => {
+            let when = if p.s("lastSeenAt").is_empty() { "还没开过会话".to_string() }
+                else { format!("上次活动 {}", render::ago(p.n("minutes").max(1))) };
+            format!("{name} 现在不在线（{when}），回答多半要等他下次开工：先做不依赖这条信息的部分。")
+        }
+        _ => format!("{name} 不在线，下次开工时会收到。"),
+    }
+}
+
+fn receipt(kind: &str, response: &V) -> String {
+    let to: Vec<_> = response.a("recipients").iter().map(|p| render::flat(p.str())).collect();
+    let mut text = format!("已发给 {}。", to.join("、"));
+    for p in response.a("presence") {
+        if !p.b("online") { text.push_str(&offline(kind, p)); }
+    }
+    text
+}
+
+fn queued(packet: V, state: &V, behind: bool, reason: &str) -> Outcome {
+    let result = effect("enqueue", packet)?;
+    let label = if behind { "behind" }
+        else if !result.b("installed") { "missing" }
+        else if !state.s("stuck").is_empty() { "stuck" }
+        else if result.a("ages").iter().any(|v| !v.nil() && v.int() < 30 * 60000) { "queued" }
+        else { "idle" };
+    let mut text = result.get("texts").s(label).to_string();
+    if !reason.is_empty() { text = text.replacen("暂时连不上服务器", reason, 1); }
+    Ok(obj!("text":text, "response":V::Null))
+}
+
+pub fn send(mut input: V) -> Outcome {
+    let state = effect("snapshot", input.get("claims").clone())?;
+    input.set("checks", state.get("checks"));
+    let kind = input.s("type");
+    let mut packet = message::content(&input, kind)?;
+    packet.set("type", kind);
+    if kind == "answer" {
+        packet.set("replyTo", input.get("replyTo"));
+        if !input.get("basis").nil() { packet.set("basis", input.get("basis")); }
+    } else {
+        let to = message::roster(input.a("to"), state.s("own"), state.get("members"))?;
+        let names: Vec<_> = to.iter().map(|m| V::from(m.s("name"))).collect();
+        packet.set("to", names);
+    }
+    // Corrections must follow the earlier message when a hook can drain the queue.
+    if state.b("backoff") { return queued(packet, &state, false, ""); }
+    let active = state.a("ages").iter().any(|v| !v.nil() && v.int() < 5 * 60000);
+    if state.s("stuck").is_empty() && active && state.b("pending") {
+        return queued(packet, &state, true, "");
+    }
+    let result = effect("publish", packet.clone())?;
+    if result.b("uncertain") { return queued(packet, &state, false, result.s("reason")); }
+    let response = result.get("response");
+    if response.nil() { return Err(fail(502, "服务器没有返回发送回执")); }
+    Ok(obj!("text":receipt(kind, response), "response":response))
+}
+
+// A retry which got an HTTP response is not necessarily a successful delivery.
+// Only permanent content errors belong in failed/; all other failures retain FIFO.
+fn retry(x: &V) -> Outcome {
+    let p = x.get("payload");
+    let kind = if !p.s("replyTo").is_empty() || p.s("type") == "answer" { "answer" }
+        else if p.s("type") == "question" { "question" } else { "message" };
+    let noun = match kind { "answer" => "回答", "question" => "提问", _ => "消息" };
+    let what = format!("暂存的{noun}「{}」", render::excerpt(p.s("summary"), 40));
+    let status = x.n("status");
+    if x.b("mismatch") {
+        return Ok(obj!("state":"deferred","text":"服务器、仓库或成员已变化，旧消息保留在原工作区，切回原身份后再补发"));
+    }
+    let response = x.get("response");
+    if !response.nil() {
+        let text = if response.a("presence").iter().any(|p| !p.b("online")) {
+            format!("{what}{}", receipt(kind, response))
+        } else { String::new() };
+        return Ok(obj!("state":"sent","text":text));
+    }
+    if matches!(status, 400 | 403 | 404 | 413 | 422) {
+        let reason = render::excerpt(x.s("reason"), 60);
+        return Ok(obj!("state":"rejected","text":format!("{what}被退回，对方没有收到：{reason}")));
+    }
+    let code = if status == 0 { "错误".to_string() } else { status.to_string() };
+    Ok(obj!("state":"hold","text":format!("服务器返回 {code}：{}", render::excerpt(x.s("reason"), 80))))
+}
+
+const LATER: &str = "回答到了会自动转给你，先做不依赖这条信息的部分。";
+
+// The host measures the single monotonic deadline and clamps both the pause
+// and request timeout to the remaining time. Only Rattle decides to poll again.
+pub fn wait(id: &str, who: &str, ms: i64) -> Outcome {
+    let name = render::flat(who);
+    let mut pause: i64 = 0;
+    loop {
+        let result = effect("poll", obj!("id":id,"ms":ms,"pause":pause))?;
+        let data = result.get("data");
+        if !data.a("ids").is_empty() && !data.s("text").is_empty() {
+            return Ok(obj!("ids":data.get("ids"), "text":data.s("text")));
+        }
+        let message = if result.b("expired") {
+            format!("等了 {} 秒，{name} 还没回答。{LATER}", ms.saturating_add(500) / 1000)
+        } else if result.b("unreachable") {
+            format!("等回答时连不上服务器，不等了：{LATER}")
+        } else if result.b("legacy") {
+            format!("服务器还不支持 --wait（请管理员升级服务器）：{LATER}")
+        } else if matches!(data.get("online"), V::Bool(false)) {
+            format!("{name} 下线了，不等了：他下次开工时会看到提问。{LATER}")
+        } else if data.b("online") {
+            pause = if pause == 0 { 500 } else { ((pause * 3 + 1) / 2).min(3000) };
+            continue;
+        } else { return Err(fail(502, "没有返回有效的等待结果")); };
+        return Ok(obj!("text":message, "ids":V::List(Vec::new())));
+    }
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "wait" => wait(x.s("id"), x.s("who"), x.n("ms")),
+        "send" => send(x.get("packet").clone()),
+        "offline" => Ok(V::from(offline(x.s("type"), x.get("presence")))),
+        "receipt" => Ok(V::from(receipt(x.s("type"), x.get("response")))),
+        "retry" => retry(x),
+        _ => Err(fail(400, "unknown outgoing operation")),
+    }
+}

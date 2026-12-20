@@ -1,0 +1,169 @@
+//! Knowledge retrieval and exact grouping use the same features on both ends.
+//! Feature IDs are assigned by the Unicode adapter for one request only.
+use crate::{fail, Outcome, V};
+use std::collections::HashSet;
+
+#[derive(Clone)]
+struct Bucket {
+    ids: Vec<usize>,
+    // If all entries already belong to one component, joining any one
+    // proves that all future edges in this bucket would be redundant.
+    unified: bool,
+}
+
+fn root(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
+}
+
+fn repeated(input: &V) -> Outcome {
+    let mut features: Vec<Vec<usize>> = Vec::new();
+    let mut frequency: Vec<usize> = Vec::new();
+    for values in input.a("features") {
+        let mut row = Vec::new();
+        for v in values.list() {
+            let id = v.int() as usize;
+            // IDs are contiguous in first-occurrence order. Never size a
+            // table by a raw integer supplied in a frame.
+            if id > frequency.len() { return Err(fail(400, "invalid feature index")); }
+            if id == frequency.len() { frequency.push(0); }
+            frequency[id] += 1;
+            row.push(id);
+        }
+        features.push(row);
+    }
+    let mut parents: Vec<_> = (0..features.len()).collect();
+    let mut order = parents.clone();
+    order.sort_by_key(|&i| features[i].len());
+    let mut index = vec![Bucket { ids: Vec::new(), unified: true }; frequency.len()];
+    let mut present = vec![0usize; frequency.len()];
+    let mut seen = vec![0usize; features.len()];
+    for i in order {
+        let n = features[i].len();
+        if n == 0 { continue; }
+        let stamp = i + 1;
+        for &key in &features[i] { present[key] = stamp; }
+        for &key in &features[i] {
+            let bucket = &index[key];
+            for &j in &bucket.ids {
+                if bucket.unified && root(&mut parents, i) == root(&mut parents, j) { break; }
+                if seen[j] == stamp { continue; }
+                seen[j] = stamp;
+                let m = features[j].len();
+                if 3 * m < n { continue; }
+                let left = root(&mut parents, i);
+                let right = root(&mut parents, j);
+                if left == right { continue; }
+                let mut common = 0;
+                for &word in &features[j] {
+                    if present[word] == stamp { common += 1; }
+                }
+                // Dice >= 0.5, including equality. Integer arithmetic avoids
+                // rounding exactly at a membership threshold.
+                if 4 * common >= n + m { parents[left] = right; }
+            }
+        }
+        // All future sets have at least n elements. A hit needs >= ceil(n/2)
+        // matches, so an arbitrary prefix of floor(n/2)+1 cannot miss it.
+        // Choose the rarest such prefix to reduce candidate fan-out.
+        features[i].sort_by_key(|&k| frequency[k]);
+        for &key in features[i].iter().take(n / 2 + 1) {
+            let bucket = &mut index[key];
+            if let Some(&first) = bucket.ids.first() {
+                if root(&mut parents, first) != root(&mut parents, i) { bucket.unified = false; }
+            }
+            bucket.ids.push(i);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); features.len()];
+    for i in 0..features.len() { groups[root(&mut parents, i)].push(i); }
+    groups.retain(|g| g.len() > 1);
+    groups.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].cmp(&b[0])));
+    Ok(V::List(groups.into_iter().take(5).map(|g| V::List(g.into_iter().map(V::from).collect())).collect()))
+}
+
+#[derive(Copy, Clone)]
+struct Score { hits: usize, total: usize }
+impl Score {
+    fn at_least(self, n: usize, d: usize) -> bool {
+        self.total != 0 && self.hits * d >= n * self.total
+    }
+    fn better(self, other: Score) -> bool {
+        self.total != 0 && (other.total == 0 || self.hits * other.total > other.hits * self.total)
+    }
+}
+
+fn rank(x: &V, ask: bool) -> V {
+    let q: HashSet<_> = x.a("question").iter().map(V::int).collect();
+    let mut matches: Vec<(usize, Score)> = Vec::new();
+    for (i, doc) in x.a("docs").iter().enumerate() {
+        let title = doc.a("title");
+        let common = title.iter().filter(|v| q.contains(&v.int())).count();
+        let coverage = Score { hits: if title.len() < 2 { 0 } else { common }, total: title.len() };
+        let score = if ask {
+            if !coverage.at_least(3, 4) || 5 * common < 2 * q.len() { continue; }
+            Score { hits: 2 * common, total: title.len() + q.len() }
+        } else {
+            let body = doc.a("all");
+            let hits = body.iter().filter(|v| q.contains(&v.int())).count();
+            let full = Score { hits: 2 * hits, total: body.len() + q.len() };
+            let best = if coverage.better(full) { coverage } else { full };
+            if !best.at_least(2, 5) { continue; }
+            best
+        };
+        matches.push((i, score));
+    }
+    matches.sort_by(|a, b| (b.1.hits * a.1.total).cmp(&(a.1.hits * b.1.total)).then(a.0.cmp(&b.0)));
+    V::List(matches.into_iter().take(if ask { 3 } else { 5 }).map(|(i, _)| V::from(i)).collect())
+}
+
+// Twice the median preserves half-millisecond precision across the integer ABI.
+fn median(mut times: Vec<i64>) -> V {
+    if times.is_empty() { return V::Null; }
+    times.sort_unstable();
+    let mid = times.len() / 2;
+    V::from(times[(times.len() - 1) / 2].saturating_add(times[mid]))
+}
+
+fn metrics(input: &V) -> V {
+    let mut waits = Vec::new();
+    let mut stale = Vec::new();
+    let mut count: usize = 0;
+    for (i, pair) in input.a("questions").iter().enumerate() {
+        if !pair.at(1).nil() { waits.push(pair.at(1).int()); }
+        else if pair.at(0).int() >= 86400000 {
+            count += 1;
+            if stale.len() < 5 { stale.push(V::from(i)); }
+        }
+    }
+    let mut basis = obj!("person":0, "confirmed":0, "checked":0, "guess":0, "none":0);
+    for row in input.a("basis") {
+        let key = if row.s("basis") == "guess" { "guess" }
+            else if row.s("via") == "person" { "person" }
+            else if matches!(row.s("basis"), "confirmed" | "checked") { row.s("basis") }
+            else { "none" };
+        let n = basis.n(key).saturating_add(row.n("c"));
+        basis.set(key, n);
+    }
+    let mut latencies = Vec::new();
+    let mut resent: usize = 0;
+    for pair in input.a("deliveries") {
+        if !pair.at(0).nil() { latencies.push(pair.at(0).int()); }
+        if pair.at(1).int() > 1 { resent += 1; }
+    }
+    obj!("answered":waits.len(), "wait":median(waits), "unansweredCount":count,
+        "stale":stale, "basis":basis, "latency":median(latencies), "resent":resent)
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "repeat" => repeated(x),
+        "related" => Ok(rank(x, true)),
+        "search" => Ok(rank(x, false)),
+        "metrics" => Ok(metrics(x)),
+        _ => Err(fail(400, "unknown knowledge operation")),
+    }
+}

@@ -35,7 +35,7 @@ function batchesOf(text: string): string[] {
 
 const fileOf = (batches: string[]) => `${HEADER}${SEP}${batches.join(SEP)}\n`;
 
-function update(root: string, fn: (text: string) => string | null): void {
+function update(root: string, fn: (text: string) => string | null, commonDir?: string): void {
   const path = join(root, RECEIVED_FILE);
   withLock(join(root, '.team', '.received.lock'), () => {
     const cur = existsSync(path) ? readFileSync(path, 'utf8') : '';
@@ -43,20 +43,20 @@ function update(root: string, fn: (text: string) => string | null): void {
     if (next !== null && next !== cur) writeAtomic(path, next);
   });
   try {
-    excludeLocally(root, '.team/');
+    excludeLocally(root, '.team/', commonDir);
   } catch {
     // 沙箱里 .git 可能是只读的；安装时已经加过排除规则
   }
 }
 
 /** 存一批送到的消息（DeliveryResponse.messagesText）。 */
-export function saveReceived(root: string, messagesText: string, count: number, when = new Date()): void {
+export function saveReceived(root: string, messagesText: string, count: number, when = new Date(), commonDir?: string): void {
   if (!messagesText.trim()) return;
   update(root, (cur) => {
     const batches = [`### ${localTime(when)} 送到 ${count} 条\n\n${messagesText.trim()}`, ...batchesOf(cur)];
     while (batches.length > 1 && (batches.length > MAX_BATCHES || Buffer.byteLength(fileOf(batches)) > MAX_BYTES)) batches.pop();
     return fileOf(batches);
-  });
+  }, commonDir);
 }
 
 export type AnswerState = 'queued' | 'sent' | 'rejected';
@@ -113,7 +113,7 @@ function loadItems(root: string): NoticeItem[] {
 const newestFirst = (a: NoticeItem, b: NoticeItem) => a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
 
 /** 存一批送到的消息的结构化内容（最新的在最前面；重发的同一条只留一份）。 */
-export function saveItems(root: string, items: unknown[]): void {
+export function saveItems(root: string, items: unknown[], commonDir?: string): void {
   const fresh = items.filter(isItem);
   if (fresh.length === 0) return;
   withLock(join(root, '.team', '.notices.lock'), () => {
@@ -125,7 +125,7 @@ export function saveItems(root: string, items: unknown[]): void {
     writeAtomic(join(root, NOTICES_FILE), `${JSON.stringify(next, null, 1)}\n`);
   });
   try {
-    excludeLocally(root, '.team/');
+    excludeLocally(root, '.team/', commonDir);
   } catch {
     // 同 received.md
   }

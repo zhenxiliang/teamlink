@@ -1,6 +1,8 @@
 // 服务器与本地连接器之间的接口：协议版本、每个接口的请求和响应，以及两边都要遵守的几条限制。
 // 注入给 AI 的文字一律由服务器渲染好（见 render.ts），连接器原样转交，不再自己拼。
 
+import { core } from '../runtime/bridge.ts';
+
 /** 协议版本。连接器的每个请求带请求头 x-teamlink-protocol，服务器的每个响应也带；/healthz 也会报。join 和签名接口都在 /api/v2/ 下。 */
 export const PROTOCOL = 2;
 export const PROTOCOL_HEADER = 'x-teamlink-protocol';
@@ -39,17 +41,8 @@ export const PERSON_MARK = '（本人写的）';
 export type Basis = 'confirmed' | 'checked' | 'guess';
 export const BASES: Basis[] = ['confirmed', 'checked', 'guess'];
 export const BASIS_LABEL: Record<Basis, string> = { confirmed: '本人确认', checked: '查证过', guess: '推测' };
-/** 命令行里 --basis 认的写法（AI 照着自然语言写也能认出来）。 */
-const BASIS_WORDS: Record<Basis, string[]> = {
-  confirmed: ['confirmed', 'user', '本人确认', '确认', '用户说的', '用户确认', '本人说的'],
-  checked: ['checked', '查证过', '查过', '查证', '本机查到的', '查到的'],
-  guess: ['guess', '推测', '猜的', '猜测'],
-};
-
-/** --basis 的值认成哪一种；认不出返回 null。 */
 export function parseBasis(word: string): Basis | null {
-  const w = word.trim().toLowerCase();
-  return BASES.find((b) => BASIS_WORDS[b].includes(w)) ?? null;
+  return core('command', { action: 'basis', word });
 }
 
 /**

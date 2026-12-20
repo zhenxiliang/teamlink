@@ -8,6 +8,8 @@ import type { AddressInfo, Socket } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { verifyArtifact } from '../runtime/artifact.ts';
+import { checkCore } from '../runtime/bridge.ts';
 import { PROTOCOL } from '../shared/protocol.ts';
 import { createApi, type TlsMaterial } from './api.ts';
 import { INVITE_DAYS, Store } from './db.ts';
@@ -78,6 +80,8 @@ export function certNames(certPem: string): string[] {
 export async function startServer(opts: { engine: Engine; port?: number; host?: string; tls?: TlsFiles }): Promise<RunningServer> {
   const { engine } = opts;
   let tls = opts.tls ? readTls(opts.tls) : undefined;
+  verifyArtifact();
+  checkCore(); // 不让缺少或错版的内核先开放端口，再在第一次送达时失败。
   const server = createApi(engine, tls);
   await new Promise<void>((ok, fail) => {
     server.once('error', fail);

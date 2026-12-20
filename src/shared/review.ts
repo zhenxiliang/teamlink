@@ -94,9 +94,9 @@ function looksEncoded(run: string): boolean {
  * 原文查一遍，再按渲染时的规整方式（说明按段落、声明按一行）查一遍：控制字符、边界标签在收件人那边会被删掉，
  * 插在中间挡住审核的东西到了那边就没了。只查规整后的也不行：续行开头的 [ 会变成 ［。
  */
-export function reviewMessage(texts: string[], allowDomains: string[]): string[] {
+export function reviewMessage(texts: string[], allowDomains: string[], visible?: string[]): string[] {
   const raw = texts.join('\n');
-  const shown = texts.map((t, i) => normalizeText(t, i > 0)).join('\n');
+  const shown = (visible ?? texts.map((t, i) => normalizeText(t, i > 0))).join('\n');
   return [...new Set([...check(raw, allowDomains), ...(shown === raw ? [] : check(shown, allowDomains))])];
 }
 

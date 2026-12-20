@@ -1,3 +1,6 @@
 node_modules/
 .teamlink-server/
 .team/
+
+build/
+bin/native/

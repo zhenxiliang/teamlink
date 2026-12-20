@@ -2,7 +2,7 @@
 // hook 请求时在同一个同步调用、同一个事务里收确认、选条目、渲染整段注入文字、记成已交出。服务器不读仓库。
 // 送达要连接器确认：交出去以后一直没确认的会重发（见 deliver）。
 
-import { createPublicKey } from 'node:crypto';
+import * as admin from './administration.ts';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -10,19 +10,15 @@ import type {
   InboxResponse,
   JoinResponse,
   NoticeItem,
-  NoticeType,
   SendResponse,
   SessionRef,
   TakeAnswersResponse,
-  Teammate,
   Tool,
 } from '../shared/protocol.ts';
-import { MAX_ACKS, memberNameError } from '../shared/protocol.ts';
-import { excerpt, normalizeText, renderBatch } from '../shared/render.ts';
+import { tryLock } from '../shared/files.ts';
 import { DEFAULT_POLICY, type Policy } from '../shared/rules.ts';
-import { newId, SYSTEM_SENDER, type DeviceInfo, type MemberRow, type RepoRow, type Store, type UndeliveredRow } from './db.ts';
-import { renderDelivery, toItem, toNoticeItem, WAIT_SESSION } from './delivery.ts';
-import { Mailbox, recipientPresence } from './mailbox.ts';
+import type { DeviceInfo, MemberRow, RepoRow, Store } from './db.ts';
+import * as delivery from './delivery.ts';
 import { loadPolicy } from './policy.ts';
 import { dispatch, type SendInput } from './dispatch.ts';
 import { ApiError, type EngineConfig } from './service.ts';
@@ -31,19 +27,8 @@ export { ApiError, DEFAULT_CONFIG, type EngineConfig } from './service.ts';
 export type { SendInput } from './dispatch.ts';
 
 const DAY = 24 * 3600_000;
-/** 开工时列 7 天内有过会话的队友，最多 8 人。 */
-const TEAMMATE_WINDOW_MS = 7 * DAY;
-const MAX_TEAMMATES = 8;
-/** inbox --all 看最近 7 天。 */
-const INBOX_WINDOW_MS = 7 * DAY;
 /** 每天的备份文件名。 */
 const BACKUP_FILE = /^teamlink-\d{4}-\d\d-\d\d\.db$/;
-/** 告诉发送人“这些没送到、已经删了”时，一条系统消息里最多列几条、每条列几个收件人、摘录几个字。 */
-const TOLD_MAX = 5;
-const TOLD_NAMES = 3;
-const TOLD_EXCERPT_CHARS = 40;
-const TYPE_LABEL: Record<NoticeType, string> = { message: '消息', question: '提问', answer: '回答' };
-
 /** 送达类请求：开工、prompt 和 post-tool、收尾检查。 */
 export interface DeliverInput extends SessionRef {
   kind: 'start' | 'activity' | 'stop';
@@ -85,158 +70,50 @@ export class Engine {
   addRepo(url: string): RepoRow {
     const u = url.trim();
     if (!u) throw new Error('需要仓库地址');
-    const existing = this.store.repoByUrl(u);
-    if (existing) return existing;
-    const repo = this.store.addRepo(u);
-    this.event('repo_added', { id: repo.id, url: u });
+    const { repo, created } = this.store.transaction(() => {
+      const prior = this.store.repoByUrl(u);
+      return { repo: prior ?? this.store.addRepo(u), created: !prior };
+    });
+    if (created) this.event('repo_added', { id: repo.id, url: u });
     return repo;
   }
 
-  /** 用邀请码加入团队。成员名当场校验：不能有控制字符和换行，1 到 32 个字。 */
-  join(input: { invite: string; name: string; publicKey: string; deviceName: string | null }): JoinResponse {
-    const why = memberNameError(input.name);
-    if (why) throw new ApiError(400, why);
-    try {
-      if (createPublicKey(input.publicKey).asymmetricKeyType !== 'ed25519') throw new Error();
-    } catch {
-      throw new ApiError(400, 'publicKey 必须是 PEM 格式的 ed25519 公钥');
-    }
-    const invalid = () => new ApiError(403, '邀请码无效、已用过或已过期');
-    let added = false;
-    const res = this.store.transaction(() => {
-      // 给现有成员再加一台设备的邀请码（teamlink-server invite --for）：名字要和那个成员一致
-      const owner = this.store.invite(input.invite)?.member_id;
-      let member = owner ? this.store.member(owner) : undefined;
-      if (owner) {
-        // 先用掉再比名字：码不能用时不透露它是给谁的；名字不对时抛错，用掉的这一步一起回滚
-        if (!member || !this.store.useInvite(input.invite, member.id)) throw invalid();
-        if (member.name !== input.name) throw new ApiError(403, `这个邀请码是给 ${member.name} 加设备用的，--name 要写 ${member.name}`);
-        added = true;
-      } else {
-        if (this.store.memberByName(input.name)) {
-          throw new ApiError(409, `成员名 ${input.name} 已被占用（要给这个成员再加一台设备，请管理员运行 teamlink-server invite --for ${input.name}）`);
-        }
-        member = this.store.addMember(input.name);
-        // 在事务里：邀请码不对时，上面加的成员一起回滚
-        if (!this.store.useInvite(input.invite, member.id)) throw invalid();
-      }
-      const device = this.store.addDevice(member.id, input.publicKey, input.deviceName);
-      return { memberId: member.id, deviceId: device.id, repos: this.store.repos().map(({ id, url }) => ({ id, url })) };
-    });
-    this.event(added ? 'device_added' : 'member_joined', { member: res.memberId, name: input.name, device: res.deviceId });
-    return res;
+  join(input: admin.Registration): JoinResponse {
+    const { event, result } = admin.register(this.store, input);
+    this.event(event, { member: result.memberId, name: input.name, device: result.deviceId });
+    return result;
   }
 
   // —— 成员和设备管理（只有服务器上的管理命令能调，接口里没有）——
 
-  /** 按名字找成员；找不到时报出现有的名字。 */
   memberNamed(name: string): MemberRow {
-    const member = this.store.memberByName(name.trim());
-    if (!member) throw new Error(`找不到成员：${name}。现有成员：${this.store.members().map((m) => m.name).join('、') || '（无）'}`);
-    return member;
+    return admin.memberNamed(this.store, name);
   }
 
-  /** 改名：消息、会话都按成员 ID 记，不受影响；队友下一次 hook 拿到新的名单。 */
   renameMember(name: string, to: string): MemberRow {
-    const member = this.memberNamed(name);
-    const why = memberNameError(to);
-    if (why) throw new Error(why);
-    if (to === member.name) return member;
-    if (this.store.memberByName(to)) throw new Error(`成员名 ${to} 已被占用`);
-    this.store.renameMember(member.id, to);
-    this.event('member_renamed', { member: member.id, from: member.name, to });
+    const member = admin.rename(this.store, name, to);
+    if (to !== member.name) this.event('member_renamed', { member: member.id, from: member.name, to });
     return { ...member, name: to };
   }
 
-  /**
-   * 移出成员：他的设备全部失效，名字空出来。别人发给他、还没送到的，先告诉发送人；他发出去、还没送到的不再送。
-   * 返回吊销了几台设备、告诉了几个发送人。
-   */
   removeMember(name: string): { member: MemberRow; devices: number; told: number } {
-    const member = this.memberNamed(name);
-    const res = this.store.transaction(() => {
-      const told = this.tellSenders(this.store.undelivered('r.member_id = ?', member.id), `${member.name} 已经被移出团队`);
-      const devices = this.store.devices().filter((d) => d.member_id === member.id).length;
-      this.store.removeMember(member.id);
-      return { devices, told };
-    });
-    this.event('member_removed', { member: member.id, name: member.name, ...res });
-    return { member, ...res };
+    const res = admin.remove(this.store, name);
+    this.event('member_removed', { member: res.member.id, name: res.member.name, devices: res.devices, told: res.told });
+    return res;
   }
 
-  /**
-   * 吊销一台设备（电脑丢了、私钥泄露）：成员还在，别的设备照常用。
-   * 这个成员的会话一起记成结束：会话不记是哪台设备开的，而交给被吊销设备的会话、还没确认的消息，要等那个会话下线（30 分钟）
-   * 才会改交给别的会话。别的设备上还开着的会话，下一次 hook 就重新算在线。
-   */
   revokeDevice(deviceId: string): { device: DeviceInfo; member: MemberRow | undefined; left: number } {
-    const all = this.store.devices();
-    const device = all.find((d) => d.id === deviceId.trim());
-    if (!device) throw new Error(`找不到设备：${deviceId}。用 teamlink-server members 查看设备 ID`);
-    this.store.transaction(() => {
-      this.store.removeDevice(device.id);
-      this.store.run('UPDATE sessions SET ended_at = ? WHERE member_id = ? AND ended_at IS NULL', this.store.now(), device.member_id);
-    });
-    const member = this.store.member(device.member_id);
-    this.event('device_revoked', { device: device.id, member: device.member_id, name: member?.name });
-    return { device, member, left: all.filter((d) => d.member_id === device.member_id).length - 1 };
-  }
-
-  /**
-   * 没送到就要删掉的消息：给每个发送人在对应的仓库里留一条系统消息，说清是哪几条（调用方放在删除的同一个事务里）。
-   * 一个发送人一个仓库只留一条，最多列 TOLD_MAX 条。返回留了几条系统消息。
-   */
-  private tellSenders(rows: UndeliveredRow[], why: string): number {
-    // 发送人 + 仓库 → 通知 ID → 那条通知和没收到的人
-    const groups = new Map<string, Map<string, { row: UndeliveredRow; to: string[] }>>();
-    for (const row of rows) {
-      const key = `${row.sender_member_id}\n${row.repo_id}`;
-      const notices = groups.get(key) ?? new Map<string, { row: UndeliveredRow; to: string[] }>();
-      groups.set(key, notices);
-      const cur = notices.get(row.id) ?? { row, to: [] };
-      notices.set(row.id, cur);
-      cur.to.push(row.recipient);
-    }
-    for (const notices of groups.values()) {
-      const list = [...notices.values()];
-      const { sender_member_id, repo_id } = list[0].row;
-      const sender = this.store.member(sender_member_id);
-      if (!sender) continue;
-      // 收件人最多列 TOLD_NAMES 个：一条群发给几十个人时，这条系统消息也不会超过注入预算
-      const names = (to: string[]) => (to.length > TOLD_NAMES ? `${to.slice(0, TOLD_NAMES).join('、')} 等 ${to.length} 人` : to.join('、'));
-      const lines = list.slice(0, TOLD_MAX).map(({ row, to }) => `- ${row.created_at.slice(0, 10)} 发给 ${names(to)} 的${TYPE_LABEL[row.type]}：${excerpt(row.summary, TOLD_EXCERPT_CHARS)}`);
-      if (list.length > TOLD_MAX) lines.push(`另有 ${list.length - TOLD_MAX} 条。`);
-      this.store.insertNotice(
-        {
-          id: newId('n'),
-          repo_id,
-          sender_member_id: SYSTEM_SENDER,
-          sender_session_id: null,
-          type: 'message',
-          summary: `你发的 ${list.length} 条消息对方一直没有收到，已经删除（${why}）。还需要的话换个方式告诉对方：\n${lines.join('\n')}`,
-          claims: [],
-          to_names: [sender.name],
-          reply_to: null,
-          client_id: null,
-          created_at: this.store.now(),
-          via: null,
-        },
-        [sender.id],
-      );
-    }
-    return groups.size;
+    const res = admin.revoke(this.store, deviceId);
+    this.event('device_revoked', { device: res.device.id, member: res.device.member_id, name: res.member?.name });
+    return res;
   }
 
   // —— 送达 ——
 
   /** 连接器确认这些已经输出给 AI 了：只认发给这个成员、已经交出去的，别的忽略。 */
-  private confirm(member: MemberRow, acks: string[] | undefined): void {
-    for (const id of (acks ?? []).slice(0, MAX_ACKS)) this.store.ack(id, member.id);
-  }
-
   /** 只收确认、不送消息：收尾检查拦过一次以后的那次结束不能再输出，但上一批的确认要及时带回来。 */
   ack(member: MemberRow, acks: string[] | undefined): void {
-    this.store.transaction(() => this.confirm(member, acks));
+    this.store.transaction(() => delivery.confirm(this.store, member, acks));
   }
 
   /**
@@ -253,53 +130,14 @@ export class Engine {
    */
   deliver(member: MemberRow, p: DeliverInput): DeliveryResponse {
     this.requireRepo(p.repoId);
-    const sessionKey = `${p.tool}:${p.sessionId}`;
-    return this.store.transaction(() => {
-      const existing = this.store.session(sessionKey);
-      if (existing && existing.member_id !== member.id) throw new ApiError(403, '这个会话号属于别的成员');
-      // 服务器第一次见到这个会话：不管是哪个 hook 发来的，都按开工处理，开工 hook 丢了也能补上
-      const fresh = !existing || existing.repo_id !== p.repoId;
-      if (fresh) this.store.startSession(sessionKey, member.id, p.repoId, p.tool);
-      else this.store.touchSession(sessionKey);
-      const start = p.kind === 'start' || fresh;
-      // 先收确认，再选条目：这个请求确认掉的不会又被选中
-      this.confirm(member, p.acks);
-      const mailbox = new Mailbox(this.store, member.id, p.repoId);
-      const since = this.store.now(-this.config.onlineWindowMs);
-      const names = this.store.members().map((m) => m.name);
-      const teammates = start ? this.teammates(member.id, p.repoId) : [];
-      const { batch, sent } = renderDelivery(mailbox, sessionKey, since, this.config.resendAfterMs, {
-        teammates,
-        // 队友行里没有的成员（7 天内没开过工的、排在 8 人以外的）也列出名字：AI 开工时就知道能点谁
-        others: start ? names.filter((n) => n !== member.name && !teammates.some((t) => t.name === n)) : [],
-        start,
-        budgetBytes: this.config.budgetBytes,
-        now: this.store.clock(),
-        basisHints: p.basisHints,
-      });
-      // 只把放进去的记成已交出，其余继续排队。旧连接器不回确认：当场算送到
-      const legacy = p.acks === undefined;
-      for (const n of sent) this.store.handOut(n.id, member.id, sessionKey, legacy);
-      const resent = sent.filter((n) => n.attempts > 0);
-      if (resent.length > 0) this.event('notice_resent', { to: member.name, session: sessionKey, ids: resent.map((n) => n.id) });
-      return {
-        text: batch.text,
-        messagesText: batch.messagesText,
-        ids: sent.map((n) => n.id),
-        types: sent.map((n) => n.type),
-        hasMessages: sent.length > 0,
-        // 每次都带：会话中途有人加入时，命令行的名单下一次 hook 就更新（内容没变连接器不写盘）
-        members: names,
-        items: sent.map(toNoticeItem),
-      };
-    });
+    return delivery.deliver(this, member, p);
   }
 
   /** 会话结束。顺带收确认：最后一批是在收尾时交给 AI 的话，确认只能跟着这个请求来。没确认的，这个成员的下一个会话会收到。 */
   endSession(member: MemberRow, tool: Tool, sessionId: string, acks?: string[]): void {
     const key = `${tool}:${sessionId}`;
     this.store.transaction(() => {
-      this.confirm(member, acks);
+      delivery.confirm(this.store, member, acks);
       const s = this.store.session(key);
       if (!s) return;
       if (s.member_id !== member.id) throw new ApiError(403, '不能结束别人的会话');
@@ -314,20 +152,7 @@ export class Engine {
    */
   takeAnswers(member: MemberRow, p: { repoId: string; question: string; basisHints?: boolean }): TakeAnswersResponse {
     this.requireRepo(p.repoId);
-    return this.store.transaction(() => {
-      const q = this.store.notice(p.question);
-      if (!q || q.repo_id !== p.repoId || q.type !== 'question') throw new ApiError(404, `找不到提问 ${normalizeText(p.question, true).slice(0, 40)}`);
-      if (q.sender_member_id !== member.id) throw new ApiError(403, '只能等自己发的提问的回答');
-      const answers = new Mailbox(this.store, member.id, p.repoId).answers(q.id, WAIT_SESSION);
-      for (const n of answers) this.store.handOut(n.id, member.id, WAIT_SESSION, false);
-      const asked = recipientPresence(this.store, q.id, p.repoId, this.store.now(-this.config.onlineWindowMs));
-      return {
-        text: answers.length > 0 ? renderBatch({ items: answers.map(toItem), budgetBytes: Infinity, now: this.store.clock(), basisHints: p.basisHints }).text : '',
-        ids: answers.map((n) => n.id),
-        online: asked.some((p) => p.online),
-        items: answers.map(toNoticeItem),
-      };
-    });
+    return delivery.takeAnswers(this, member, p.repoId, p.question, p.basisHints);
   }
 
   // —— 发消息 ——
@@ -341,25 +166,6 @@ export class Engine {
     return dispatch(this, member, input);
   }
 
-  // —— 队友概况 ——
-
-  /** 7 天内在这个仓库有过会话的队友（不含自己），每人一个会话（在线的优先，其次最近活动的）：在线的排前面，其余按最近活动排，最多 8 人。 */
-  teammates(memberId: string, repoId: string): Teammate[] {
-    const rows = this.store.recentSessions(repoId, this.store.now(-TEAMMATE_WINDOW_MS));
-    const since = this.store.clock() - this.config.onlineWindowMs;
-    const online = (s: { ended_at: string | null; last_seen_at: string }) => !s.ended_at && Date.parse(s.last_seen_at) >= since;
-    const picked = new Map<string, (typeof rows)[number]>();
-    for (const s of rows) {
-      if (s.member_id === memberId) continue;
-      const cur = picked.get(s.member_id);
-      if (!cur || (!online(cur) && online(s))) picked.set(s.member_id, s);
-    }
-    return [...picked.values()]
-      .map((s) => ({ name: s.name, tool: s.tool, online: online(s), lastSeenAt: s.last_seen_at }))
-      .sort((a, b) => Number(b.online) - Number(a.online) || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
-      .slice(0, MAX_TEAMMATES);
-  }
-
   // —— 查看 ——
 
   /**
@@ -368,18 +174,7 @@ export class Engine {
    */
   lookup(member: MemberRow, repoId: string, id: string): NoticeItem {
     this.requireRepo(repoId);
-    const shown = normalizeText(id, true).slice(0, 40);
-    const n = this.store.notice(id);
-    if (!n || n.repo_id !== repoId) throw new ApiError(404, `找不到通知 ${shown}`);
-    if (n.sender_member_id !== member.id && !this.store.isRecipient(n.id, member.id)) throw new ApiError(403, '只能查自己发的或者收到的通知');
-    if (n.type === 'question') {
-      if (n.sender_member_id !== member.id) throw new ApiError(400, `${shown} 是别人问你的提问，不是事实`);
-      const answer = new Mailbox(this.store, member.id, repoId).latestAnswer(n.id);
-      if (!answer) throw new ApiError(404, `提问 ${shown} 还没有回答`);
-      return toNoticeItem(answer);
-    }
-    const question = n.reply_to ? this.store.notice(n.reply_to) : undefined;
-    return toNoticeItem({ ...n, sender_name: this.store.member(n.sender_member_id)?.name ?? null, question: question?.summary ?? null, attempts: 0 });
+    return delivery.lookup(this.store, member, repoId, id);
   }
 
   /**
@@ -388,9 +183,7 @@ export class Engine {
    */
   inbox(member: MemberRow, repoId: string, all: boolean, basisHints = true): InboxResponse {
     this.requireRepo(repoId);
-    const rows = new Mailbox(this.store, member.id, repoId).inbox(all ? this.store.now(-INBOX_WINDOW_MS) : null);
-    if (rows.length === 0) return { text: all ? '最近 7 天没有收到消息。' : '没有还没送到的消息。', count: 0 };
-    return { text: renderBatch({ items: rows.map(toItem), budgetBytes: Infinity, now: this.store.clock(), basisHints }).text, count: rows.length };
+    return delivery.inbox(this.store, member, repoId, all, basisHints);
   }
 
   // —— 备份 ——
@@ -405,22 +198,31 @@ export class Engine {
     const target = join(dir, `teamlink-${this.store.now().slice(0, 10)}.db`);
     if (existsSync(target)) return null;
     mkdirSync(dir, { recursive: true });
-    // 先写临时文件再改名：备份到一半断了（磁盘满、进程被杀），不会留下一个看着完整、其实只有半截的备份
-    const tmp = `${target}.tmp`;
-    rmSync(tmp, { force: true });
+    // One lock for the whole retention set: crossing midnight must not
+    // let a second writer remove the first writer's unfinished snapshot.
+    const release = tryLock(join(dir, '.daily.lock'), 60_000);
+    if (!release) return null;
     try {
-      this.store.backupTo(tmp);
-      renameSync(tmp, target);
-    } catch (e) {
+      if (existsSync(target)) return null;
+      // 先写临时文件再改名：备份到一半断了（磁盘满、进程被杀），不会留下一个看着完整、其实只有半截的备份
+      const tmp = `${target}.tmp`;
       rmSync(tmp, { force: true });
-      throw e;
+      try {
+        this.store.backupTo(tmp);
+        renameSync(tmp, target);
+      } catch (e) {
+        rmSync(tmp, { force: true });
+        throw e;
+      }
+      const files = readdirSync(dir);
+      const all = files.filter((f) => BACKUP_FILE.test(f)).sort();
+      // 以前哪天做到一半被杀掉留下的临时文件也删：已经持有跨进程的备份锁
+      const stale = files.filter((f) => f.endsWith('.tmp') && BACKUP_FILE.test(f.slice(0, -4)));
+      for (const f of [...all.slice(0, -this.config.backupKeep), ...stale]) rmSync(join(dir, f), { force: true });
+      return target;
+    } finally {
+      release();
     }
-    const files = readdirSync(dir);
-    const all = files.filter((f) => BACKUP_FILE.test(f)).sort();
-    // 以前哪天做到一半被杀掉留下的临时文件也删：只有服务器这一个进程做备份，这时候没有别人在写
-    const stale = files.filter((f) => f.endsWith('.tmp') && BACKUP_FILE.test(f.slice(0, -4)));
-    for (const f of [...all.slice(0, -this.config.backupKeep), ...stale]) rmSync(join(dir, f), { force: true });
-    return target;
   }
 
   // —— 清理 ——
@@ -433,7 +235,7 @@ export class Engine {
     const cutoff = this.store.now(-this.config.retentionDays * DAY);
     return this.store.transaction(() => {
       const sessions = this.store.run('DELETE FROM sessions WHERE last_seen_at < ?', cutoff);
-      const told = this.tellSenders(this.store.undelivered('n.created_at < ?', cutoff), `超过 ${this.config.retentionDays} 天`);
+      const told = admin.tellSenders(this.store, this.store.undelivered('expired', cutoff), `超过 ${this.config.retentionDays} 天`);
       this.store.run('DELETE FROM recipients WHERE notice_id IN (SELECT id FROM notices WHERE created_at < ?)', cutoff);
       const notices = this.store.run('DELETE FROM notices WHERE created_at < ?', cutoff);
       this.store.run('DELETE FROM invites WHERE used_by IS NULL AND expires_at < ?', this.store.now());

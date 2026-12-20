@@ -1,0 +1,112 @@
+//! Client-side event dispatcher. This file never sees a device key, an
+//! arbitrary filesystem path or a URL. The host commits delivery only after
+//! the consumer accepts the output. A rejected retry precedes ordinary notes.
+use crate::{effect, fail, render, Outcome, V};
+use std::collections::HashSet;
+
+const NOTE_LIMIT: usize = 800;
+const HEAD: &str = "teamlink 补发结果（你之前暂存的消息）：";
+const HINT: &str = "被退回的：按原因改写后重发，或者告诉你的用户。";
+
+fn more(n: usize) -> String {
+    format!("（另有 {n} 条没列出，被退回的原件在 .team/outbox/failed/）")
+}
+
+fn notes(items: &[V], hint: bool) -> String {
+    if items.is_empty() { return String::new(); }
+    let mut seen = HashSet::new();
+    let mut rejected = Vec::new();
+    let mut others = Vec::new();
+    for item in items {
+        let text = item.s("text");
+        let kind = item.s("kind");
+        if !seen.insert((kind, text)) { continue; }
+        if kind == "rejected" { rejected.push(text); } else { others.push(text); }
+    }
+    let tail = if hint && !rejected.is_empty() { HINT } else { "" };
+    let reserved = if tail.is_empty() { 0 } else { 1 + tail.len() };
+    let count = rejected.len() + others.len();
+    let mut out = HEAD.to_string();
+    for (i, text) in rejected.iter().chain(others.iter()).enumerate() {
+        let line = format!("\n- {}", render::excerpt(text, 200));
+        let left = count - i - 1;
+        let suffix = if left == 0 { 0 } else { 1 + more(left).len() };
+        if out.len() + line.len() + suffix + reserved > NOTE_LIMIT {
+            out.push('\n');
+            out.push_str(&more(count - i));
+            break;
+        }
+        out.push_str(&line);
+    }
+    if !tail.is_empty() { out.push('\n'); out.push_str(tail); }
+    out
+}
+
+fn join(parts: &[&str]) -> String {
+    parts.iter().copied().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+fn finish(batch: &V, rejected: bool) -> String {
+    let mut todo = Vec::new();
+    if batch.b("hasMessages") {
+        let types = batch.a("types");
+        let has = |name: &str| types.iter().any(|v| v.str() == name);
+        if has("question") { todo.push("有提问，先 teamlink reply 再结束"); }
+        if has("answer") { todo.push("有回答，按回答落实"); }
+        if types.is_empty() || has("message") { todo.push("有消息，检查要不要据此调整当前的改动"); }
+    }
+    if rejected { todo.push("有被退回的，按原因改写后重发，或者告诉你的用户"); }
+    format!("结束之前：{}。", todo.join("；"))
+}
+
+fn stop(x: &V) -> Outcome {
+    let backoff = x.b("backoff");
+    if !backoff { effect("flush", V::Null)?; }
+    if x.b("active") || effect("blocked", V::Null)?.yes() {
+        if !backoff { effect("acks", V::Null)?; }
+        return Ok(obj!("retain":true));
+    }
+    let batch = effect("deliver", V::from("stopCheck"))?;
+    let items = effect("notes", V::Null)?;
+    let rejected = items.list().iter().any(|v| v.s("kind") == "rejected");
+    if !batch.b("hasMessages") && !rejected { return Ok(obj!("output":"")); }
+    let messages = if batch.b("hasMessages") { batch.s("text") } else { "" };
+    let reason = join(&[&notes(items.list(), false), messages, &finish(&batch, rejected)]);
+    let output = obj!("decision":"block", "reason":reason).encode();
+    Ok(obj!("output":output,"block":true))
+}
+
+fn event(x: &V) -> Outcome {
+    let name = match x.s("event") {
+        "session-end" => {
+            // End first, even in backoff: the last acknowledgements travel with it.
+            effect("end", V::Null)?;
+            effect("flush", V::Null)?;
+            return Ok(obj!("retain":true));
+        }
+        "stop" => return stop(x),
+        "session-start" => "SessionStart",
+        "prompt" => "UserPromptSubmit",
+        "post-tool" => "PostToolUse",
+        _ => return Ok(obj!("output":"")),
+    };
+    effect("touch", V::from(x.s("event") == "prompt"))?;
+    let start = x.s("event") == "session-start";
+    if !x.b("backoff") { effect("flush", V::Null)?; }
+    let batch = if start || !x.b("backoff") {
+        effect("deliver", V::from(if start { "start" } else { "activity" }))?
+    } else { V::Null };
+    let items = effect("notes", V::Null)?;
+    let text = join(&[&notes(items.list(), true), batch.s("text")]);
+    if text.is_empty() { return Ok(obj!("output":"")); }
+    let content = obj!("hookEventName":name,"additionalContext":text);
+    Ok(obj!("output":obj!("hookSpecificOutput":content).encode()))
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "event" => event(x),
+        "notes" => Ok(V::from(notes(x.a("notes"), x.b("hint")))),
+        _ => Err(fail(400, "unknown hook operation")),
+    }
+}

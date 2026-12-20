@@ -40,6 +40,25 @@ export class Mailbox {
     this.repoId = repoId;
   }
 
+  /** 没有已交出或需保留给提问会话的消息时，队列的每条记录都可送。
+   * 只传计数和实际要读的前缀；有例外才交给 Rattle 逐条决定重发顺序。 */
+  simpleCount(): number | null {
+    const row = this.store.get<{ n: number; special: number | null }>(
+      `SELECT count(*) AS n, max(r.delivered_at IS NOT NULL OR n.type='answer') AS special
+       FROM recipients r JOIN notices n ON n.id = r.notice_id
+       WHERE r.member_id=? AND n.repo_id=? AND r.acked_at IS NULL`, this.memberId, this.repoId,
+    );
+    return row && !row.special ? row.n : null;
+  }
+
+  prefix(offset: number, limit: number) {
+    return this.store.all<{ id: string }>(
+      `SELECT n.id FROM recipients r JOIN notices n ON n.id=r.notice_id
+       WHERE r.member_id=? AND n.repo_id=? AND r.acked_at IS NULL ORDER BY ${PRIORITY} LIMIT ? OFFSET ?`,
+      this.memberId, this.repoId, limit, offset,
+    ).map(n => n.id);
+  }
+
   /** 包括已经交出但还没确认的。普通消息不必关联提问或发送人。 */
   queue(): QueueEntry[] {
     return this.store.all<QueueEntry>(

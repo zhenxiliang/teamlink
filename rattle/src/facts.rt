@@ -1,0 +1,126 @@
+//! A fact can cite a confirmed source, or be vouched for by its recorder.
+//! An unverified guess must never be promoted by adding --basis.
+use crate::{fail, render::{self, space, flat, excerpt}, Fault, Outcome, V};
+
+fn filename(title: &str) -> String {
+    let mut out = String::new();
+    for c in flat(title).trim_matches(space).chars() {
+        let avoid = "/\\:*?\"<>|#%`$'!&;(){}[]".contains(c) || space(c);
+        let ch = if avoid { '-' } else { c };
+        if out.is_empty() && matches!(ch, '-' | '.') { continue; }
+        if ch == '-' && out.ends_with('-') { continue; }
+        out.push(ch);
+    }
+    out.trim_end_matches('-').chars().take(60).collect()
+}
+
+fn check_title(title: &str) -> Result<String, Fault> {
+    let raw = title.trim_matches(space);
+    if raw.is_empty() { return Err(fail(400, "主题不能为空：写一个短语，比如“交易所下单限额”")); }
+    if title.chars().any(|c| matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')) {
+        return Err(fail(400, "主题只能写一行"));
+    }
+    if raw.chars().count() > 40 { return Err(fail(400, "主题最长 40 个字，写成一个短语，细节放进事实里")); }
+    let file = filename(raw);
+    if file.is_empty() { return Err(fail(400, "主题里要有文字")); }
+    if file.eq_ignore_ascii_case("readme") { return Err(fail(400, "主题不能叫 README")); }
+    Ok(file)
+}
+
+fn body(text: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+    for part in lines.split('\n') {
+        let f = flat(part);
+        let line = f.trim_end_matches(space);
+        if line.is_empty() { gap = true; continue; }
+        if !out.is_empty() { out.push_str(if gap { "\n\n" } else { "\n" }); }
+        gap = false;
+        let text = if out.is_empty() { line.trim_start_matches(space) } else { line };
+        let metadata = ["- 依据：", "- 来源：", "- 记录：", "- 以前："];
+        if metadata.iter().any(|start| text.starts_with(*start)) {
+            out.push('•');
+            out.push_str(&text[1..]);
+        } else { out.push_str(text); }
+    }
+    out.trim_matches(space).to_string()
+}
+
+fn label(key: &str) -> &'static str {
+    if key == "person" { "本人写的" } else { render::label(key) }
+}
+
+fn prepare(input: &V) -> Outcome {
+    let file = check_title(input.s("title"))?;
+    let title = flat(input.s("title")).trim_matches(space).to_string();
+    let from = input.get("from");
+    let id = flat(from.s("id"));
+    if from.s("type") == "question" {
+        return Err(fail(400, format!("{id} 是别人问你的提问，不是事实：--from 写回答号、消息号，或者你自己问过的提问号（记的是它最新的一条回答）")));
+    }
+    let raw = input.s("body");
+    let text = body(if raw.trim_matches(space).is_empty() { from.s("summary") } else { raw });
+    if text.is_empty() { return Err(fail(400, "缺少事实内容：写在主题后面，或者用 --from 通知号 取那条回答的原文")); }
+    let len = text.chars().count();
+    if len > 500 {
+        return Err(fail(400, format!("事实最多 500 字，这条有 {len} 字：只写结论，来龙去脉留在代码和提交说明里")));
+    }
+    let source_basis = if from.s("via") == "person" && from.s("basis") != "guess" { "person" } else { from.s("basis") };
+    let supplied = input.s("basis");
+    let direct = "不带 --from，把事实写在主题后面再加 --basis";
+    if source_basis == "guess" {
+        return Err(fail(400, format!("推测不进团队事实：{id} 是对方的推测，不能当出处。请对方本人确认以后再答一次；你自己查证过、你的用户确认过的，{direct}")));
+    }
+    if supplied == "guess" { return Err(fail(400, "推测不进团队事实：先找本人确认，或者自己查证以后再记")); }
+    if !source_basis.is_empty() && !supplied.is_empty() && supplied != source_basis {
+        return Err(fail(400, format!("{id} 自己带着依据（{}），记下来的依据和来源都以它为准：去掉 --basis 再记。你另外查证过、你的用户另外确认过的，{direct}", label(source_basis))));
+    }
+    let basis = if source_basis.is_empty() { supplied } else { source_basis };
+    if label(basis).is_empty() {
+        let more = if from.nil() { String::new() } else { format!("。{id} 回答时没写依据") };
+        return Err(fail(400, format!("不知道依据：加 --basis 本人确认（你的用户亲口说的）或 查证过（你在本机或系统里查到的）{more}")));
+    }
+    let recorded = format!("{}，{}", flat(input.s("recorder")), input.s("date"));
+    let sender = flat(from.s("sender"));
+    let source = if from.nil() { recorded.clone() } else if !source_basis.is_empty() {
+        let day: String = from.s("createdAt").chars().take(10).collect();
+        let q = from.get("replyTo");
+        let detail = if from.s("type") == "answer" && !q.nil() {
+            let quote = if q.s("question").is_empty() { String::new() } else { format!("「{}」", excerpt(q.s("question"), 30)) };
+            format!("回答提问{quote}（{}）", flat(q.s("id")))
+        } else { format!("消息（{id}）") };
+        format!("{sender}，{day}，{detail}")
+    } else {
+        let kind = if from.s("type") == "answer" { "回答" } else { "消息" };
+        format!("{recorded}，参照{sender}没写依据的{kind}（{id}）")
+    };
+    Ok(obj!("stem":file, "fact":obj!("title":title, "body":text, "basis":label(basis), "recorded":recorded,
+        "source":source, "history":V::List(vec![]))))
+}
+
+fn revise(input: &V) -> Outcome {
+    let old = input.get("old");
+    let new = input.get("fact");
+    if old.s("title") != new.s("title") {
+        return Err(fail(409, format!("文件名冲突：已有主题「{}」，请换一个不同的主题名", flat(old.s("title")))));
+    }
+    if old.s("body") == new.s("body") { return Ok(V::Null); }
+    let line = old.s("source").split('，').take(2).collect::<Vec<_>>().join("，");
+    let info = [old.s("basis"), line.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("，");
+    let mut history = vec![V::from(format!("{}（{info}）", excerpt(old.s("body"), 60)))];
+    history.extend(old.a("history").iter().take(2).cloned());
+    Ok(V::List(history))
+}
+
+pub fn run(input: &V) -> Outcome {
+    match input.s("action") {
+        "filename" => Ok(V::from(filename(input.s("title")))),
+        "title" => Ok(match check_title(input.s("title")) {
+            Ok(_) => V::Null, Err(e) => V::from(e.message),
+        }),
+        "prepare" => prepare(input),
+        "revise" => revise(input),
+        _ => Err(fail(400, "unknown fact operation")),
+    }
+}

@@ -1,0 +1,224 @@
+//! Values for the private, line-delimited exchange with the Node I/O adapter.
+//! HTTP parsing, authentication and body size checks precede this channel.
+//! No evaluation, serde, foreign code or per-field round trips.
+
+#[derive(Clone, Debug)]
+pub enum V {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Decimal(String),
+    Text(String),
+    List(Vec<V>),
+    Map(Vec<(String, V)>),
+}
+
+impl From<bool> for V { fn from(x: bool) -> Self { V::Bool(x) } }
+impl From<i64> for V { fn from(x: i64) -> Self { V::Int(x) } }
+impl From<i32> for V { fn from(x: i32) -> Self { V::Int(x as i64) } }
+impl From<usize> for V { fn from(x: usize) -> Self { V::Int(x as i64) } }
+impl From<&str> for V { fn from(x: &str) -> Self { V::Text(x.to_string()) } }
+impl From<&String> for V { fn from(x: &String) -> Self { V::Text(x.clone()) } }
+impl From<String> for V { fn from(x: String) -> Self { V::Text(x) } }
+impl From<&V> for V { fn from(x: &V) -> Self { x.clone() } }
+impl From<Vec<V>> for V { fn from(x: Vec<V>) -> Self { V::List(x) } }
+
+static NIL: V = V::Null;
+
+impl V {
+    pub fn nil(&self) -> bool { matches!(self, V::Null) }
+    pub fn is_text(&self) -> bool { matches!(self, V::Text(_)) }
+    pub fn is_list(&self) -> bool { matches!(self, V::List(_)) }
+    pub fn is_map(&self) -> bool { matches!(self, V::Map(_)) }
+    pub fn str(&self) -> &str { match self { V::Text(s) => s.as_str(), _ => "" } }
+    pub fn int(&self) -> i64 { match self { V::Int(i) => *i, _ => 0 } }
+    pub fn yes(&self) -> bool { matches!(self, V::Bool(true)) }
+    pub fn list(&self) -> &[V] { match self { V::List(a) => a.as_slice(), _ => &[] } }
+    pub fn pairs(&self) -> &[(String, V)] { match self { V::Map(m) => m.as_slice(), _ => &[] } }
+    pub fn at(&self, n: usize) -> &V { self.list().get(n).unwrap_or(&NIL) }
+    pub fn get(&self, key: &str) -> &V {
+        for (k, v) in self.pairs() {
+            if k == key { return v; }
+        }
+        &NIL
+    }
+    pub fn has(&self, key: &str) -> bool { self.pairs().iter().any(|(k, _)| k == key) }
+    pub fn s(&self, key: &str) -> &str { self.get(key).str() }
+    pub fn n(&self, key: &str) -> i64 { self.get(key).int() }
+    pub fn b(&self, key: &str) -> bool { self.get(key).yes() }
+    pub fn a(&self, key: &str) -> &[V] { self.get(key).list() }
+    pub fn set(&mut self, key: &str, x: impl Into<V>) {
+        if let V::Map(pairs) = self {
+            for (k, v) in pairs.iter_mut() {
+                if k == key { *v = x.into(); return; }
+            }
+            pairs.push((key.to_string(), x.into()));
+        }
+    }
+    pub fn encode(&self) -> String {
+        let mut s = String::new();
+        self.write(&mut s);
+        s
+    }
+    fn write(&self, s: &mut String) {
+        match self {
+            V::Null => s.push_str("null"),
+            V::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
+            V::Int(n) => s.push_str(&n.to_string()),
+            V::Decimal(raw) => s.push_str(raw),
+            V::Text(text) => quote(text, s),
+            V::List(items) => {
+                s.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { s.push(','); }
+                    item.write(s);
+                }
+                s.push(']');
+            }
+            V::Map(pairs) => {
+                s.push('{');
+                for (i, (key, item)) in pairs.iter().enumerate() {
+                    if i > 0 { s.push(','); }
+                    quote(key, s);
+                    s.push(':');
+                    item.write(s);
+                }
+                s.push('}');
+            }
+        }
+    }
+}
+
+fn quote(text: &str, out: &mut String) {
+    out.push('"');
+    let mut begin = 0;
+    for (i, c) in text.bytes().enumerate() {
+        if c < 32 || c == b'\\' || c == b'"' {
+            out.push_str(&text[begin..i]);
+            match c {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\t' => out.push_str("\\t"),
+                b'\r' => out.push_str("\\r"),
+                _ => out.push_str(&format!("\\u{c:04x}")),
+            }
+            begin = i + 1;
+        }
+    }
+    out.push_str(&text[begin..]);
+    out.push('"');
+}
+
+// Input is canonical JSON.stringify output, not raw remote HTTP data. Structured
+// fields are integral; other JSON numbers stay numbers (in particular not null).
+struct Reader<'a> { src: &'a str, pos: usize }
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> u8 { self.src.as_bytes().get(self.pos).copied().unwrap_or(0) }
+    fn take(&mut self, wanted: u8) -> bool {
+        if self.peek() != wanted { return false; }
+        self.pos += 1;
+        true
+    }
+    fn word(&mut self, token: &str, v: V) -> Option<V> {
+        if !self.src[self.pos..].starts_with(token) { return None; }
+        self.pos += token.len();
+        Some(v)
+    }
+    fn hex(&mut self) -> Option<u32> {
+        let mut result = 0;
+        for _ in 0..4 {
+            let c = self.peek();
+            result = result * 16 + (c as char).to_digit(16)?;
+            self.pos += 1;
+        }
+        Some(result)
+    }
+    fn escape(&mut self) -> Option<char> {
+        let c = self.peek();
+        self.pos += 1;
+        Some(match c {
+            b'n' => '\n', b't' => '\t', b'r' => '\r',
+            b'b' => '\x08', b'f' => '\x0c',
+            b'"' | b'\\' | b'/' => c as char,
+            b'u' => {
+                let u = self.hex()?;
+                if (0xd800..=0xdbff).contains(&u) && self.src[self.pos..].starts_with("\\u") {
+                    let before = self.pos;
+                    self.pos += 2;
+                    let v = self.hex()?;
+                    if (0xdc00..=0xdfff).contains(&v) {
+                        return char::from_u32(0x10000 + (u - 0xd800) * 1024 + (v - 0xdc00));
+                    }
+                    self.pos = before;
+                }
+                char::from_u32(u).unwrap_or('\u{fffd}')
+            }
+            _ => return None,
+        })
+    }
+    fn text(&mut self) -> Option<String> {
+        if !self.take(b'"') { return None; }
+        let mut s = String::new();
+        loop {
+            let begin = self.pos;
+            while self.peek() >= 32 && self.peek() != b'"' && self.peek() != b'\\' { self.pos += 1; }
+            s.push_str(&self.src[begin..self.pos]);
+            if self.take(b'"') { return Some(s); }
+            if !self.take(b'\\') { return None; }
+            s.push(self.escape()?);
+        }
+    }
+    fn value(&mut self, level: usize) -> Option<V> {
+        if level > 48 { return None; }
+        match self.peek() {
+            b'n' => self.word("null", V::Null),
+            b't' => self.word("true", V::Bool(true)),
+            b'f' => self.word("false", V::Bool(false)),
+            b'"' => Some(V::Text(self.text()?)),
+            b'[' => {
+                self.pos += 1;
+                let mut a = Vec::new();
+                if !self.take(b']') {
+                    loop {
+                        a.push(self.value(level + 1)?);
+                        if self.take(b']') { break; }
+                        if !self.take(b',') { return None; }
+                    }
+                }
+                Some(V::List(a))
+            }
+            b'{' => {
+                self.pos += 1;
+                let mut pairs = Vec::new();
+                if !self.take(b'}') {
+                    loop {
+                        let key = self.text()?;
+                        if !self.take(b':') { return None; }
+                        pairs.push((key, self.value(level + 1)?));
+                        if self.take(b'}') { break; }
+                        if !self.take(b',') { return None; }
+                    }
+                }
+                Some(V::Map(pairs))
+            }
+            b'0'..=b'9' | b'-' => {
+                let start = self.pos;
+                while matches!(self.peek(), b'0'..=b'9' | b'-' | b'+' | b'e' | b'E' | b'.') { self.pos += 1; }
+                let token = &self.src[start..self.pos];
+                match token.parse::<i64>() {
+                    Ok(n) => Some(V::Int(n)),
+                    Err(_) => token.parse::<f64>().ok().map(|_| V::Decimal(token.to_string())),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn decode(line: &str) -> Option<V> {
+    let mut r = Reader { src: line, pos: 0 };
+    let v = r.value(0)?;
+    if r.pos == line.len() { Some(v) } else { None }
+}

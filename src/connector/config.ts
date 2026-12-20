@@ -1,7 +1,8 @@
 // 本地配置：成员身份（含设备私钥）存在 $TEAMLINK_HOME（默认 ~/.teamlink），仓库配置存在仓库根目录的 .teamlink.json。
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { writeAtomic, withLock } from '../shared/files.ts';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
@@ -38,11 +39,12 @@ export function loadIdentities(): Record<string, Identity> {
 }
 
 export function saveIdentity(id: Identity): void {
-  const all = loadIdentities();
-  all[normServer(id.server)] = { ...id, server: normServer(id.server) };
   mkdirSync(teamlinkHome(), { recursive: true, mode: 0o700 });
-  writeFileSync(identitiesPath(), JSON.stringify(all, null, 2), { mode: 0o600 });
-  chmodSync(identitiesPath(), 0o600);
+  withLock(identitiesPath() + '.lock', () => {
+    const all = loadIdentities();
+    all[normServer(id.server)] = { ...id, server: normServer(id.server) };
+    writeAtomic(identitiesPath(), JSON.stringify(all, null, 2), 0o600, true);
+  });
 }
 
 export function identityFor(server: string): Identity | undefined {
@@ -55,6 +57,27 @@ export function git(cwd: string, args: string[]): string | null {
   return r.status === 0 ? r.stdout.trim() : null;
 }
 
+export interface Worktree {
+  root: string;
+  stateDir: string;
+  commonDir: string;
+}
+
+// Resolve all git paths together. A linked worktree has its own session files
+// but shares info/exclude with the primary checkout.
+export function worktree(cwd: string): Worktree | null {
+  const paths = git(cwd, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])?.split('\n');
+  if (!paths) return null;
+  if (paths.length === 3 && paths.every(isAbsolute)) {
+    return { root: paths[0], stateDir: join(paths[1], 'teamlink'), commonDir: paths[2] };
+  }
+  // Older Git versions echo unrecognised options.
+  const root = repoRoot(cwd);
+  const dir = root && git(root, ['rev-parse', '--absolute-git-dir']);
+  const common = root && git(root, ['rev-parse', '--git-common-dir']);
+  return root && dir && common ? { root, stateDir: join(dir, 'teamlink'), commonDir: resolve(root, common) } : null;
+}
+
 export function repoRoot(cwd: string): string | null {
   return git(cwd, ['rev-parse', '--show-toplevel']);
 }
@@ -65,16 +88,16 @@ export function readRepoConfig(root: string): RepoConfig | null {
 }
 
 export function writeRepoConfig(root: string, cfg: RepoConfig): void {
-  writeFileSync(join(root, REPO_CONFIG), JSON.stringify({ ...cfg, server: normServer(cfg.server) }, null, 2) + '\n');
+  writeAtomic(join(root, REPO_CONFIG), JSON.stringify({ ...cfg, server: normServer(cfg.server) }, null, 2) + '\n', 0o644);
 }
 
 /** 把一行加进 .git/info/exclude（各 worktree 共用），让本机生成的文件不出现在 git status 里。 */
-export function excludeLocally(root: string, pattern: string): void {
-  const gitDir = git(root, ['rev-parse', '--git-common-dir']) ?? '.git';
+export function excludeLocally(root: string, pattern: string, commonDir?: string): void {
+  const gitDir = commonDir ?? git(root, ['rev-parse', '--git-common-dir']) ?? '.git';
   const infoDir = join(isAbsolute(gitDir) ? gitDir : resolve(root, gitDir), 'info');
   const p = join(infoDir, 'exclude');
   const cur = existsSync(p) ? readFileSync(p, 'utf8') : '';
   if (cur.split('\n').includes(pattern)) return;
   mkdirSync(infoDir, { recursive: true });
-  writeFileSync(p, `${cur}${cur && !cur.endsWith('\n') ? '\n' : ''}${pattern}\n`);
+  appendFileSync(p, `${cur && !cur.endsWith('\n') ? '\n' : ''}${pattern}\n`);
 }

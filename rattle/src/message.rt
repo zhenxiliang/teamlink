@@ -1,0 +1,137 @@
+//! Shared by a local preflight and authenticated server dispatch.
+//! A cached roster may disprove a name, but can never grant authority.
+use crate::{fail, render, Outcome, V};
+use std::collections::{HashMap, HashSet};
+
+pub fn content(x: &V, kind: &str) -> Outcome {
+    let raw = x.get("summary");
+    if !raw.nil() && !raw.is_text() { return Err(fail(400, "summary 必须是字符串")); }
+    let text = raw.str().trim_end_matches(render::space);
+    let length = text.chars().count();
+    if length > 500 {
+        return Err(fail(413, format!("说明最多 500 字，这条有 {length} 字：请精简后重发")));
+    }
+    let list = x.get("claims");
+    if !list.nil() && !list.is_list() { return Err(fail(400, "claims 必须是数组")); }
+    if list.list().len() > 20 {
+        return Err(fail(413, format!("声明最多 20 条，这条有 {} 条：只列最要紧的", list.list().len())));
+    }
+    let mut claims = Vec::new();
+    for (i, c) in list.list().iter().enumerate() {
+        // The host uses Unicode property escapes for L/N and the path syntax.
+        let check = x.get("checks").at(i);
+        if check.is_text() { return Err(fail(400, check.str())); }
+        if !c.get("file").is_text() || !c.get("symbol").is_text() || !matches!(
+            c.s("change"), "added" | "removed" | "signature_changed" | "behavior_changed"
+        ) { return Err(fail(400, "每条声明需要 file、symbol 和 change")); }
+        claims.push(obj!("file":c.s("file"), "symbol":c.s("symbol"), "change":c.s("change")));
+    }
+    if text.is_empty() && (kind != "message" || claims.is_empty()) {
+        return Err(fail(400, if kind == "message" { "缺少说明：--summary \"改了什么、为什么\"" } else { "缺少内容" }));
+    }
+    Ok(obj!("summary":text, "claims":claims))
+}
+
+pub fn roster(names: &[V], own: &str, members: &V) -> Result<Vec<V>, crate::Fault> {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    let mut missing = Vec::new();
+    let mut by_name = HashMap::new();
+    for m in members.list() { by_name.insert(m.s("name"), m); }
+    for n in names {
+        let name = n.str().trim_matches(render::space);
+        if name.is_empty() || !seen.insert(name) { continue; }
+        if let Some(m) = by_name.get(name) {
+            if name != own { wanted.push((*m).clone()); }
+        } else if members.is_list() {
+            missing.push(render::flat(name));
+        } else if name != own {
+            wanted.push(obj!("name": name));
+        }
+    }
+    if seen.is_empty() { return Err(fail(400, "没写发给谁：用 --to 成员名 点名（可以写多次）")); }
+    if !missing.is_empty() {
+        let all: Vec<_> = members.list().iter().map(|m| render::flat(m.s("name"))).collect();
+        return Err(fail(400, format!("找不到成员：{}。现有成员：{}", missing.join("、"), all.join("、"))));
+    }
+    if wanted.is_empty() { return Err(fail(400, "不能只发给你自己")); }
+    Ok(wanted)
+}
+
+fn prepare(x: &V) -> Outcome {
+    if !x.get("clientId").nil() {
+        let id = x.s("clientId");
+        if !(8..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(fail(400, "clientId 格式不对"));
+        }
+    }
+    let kind = if !x.s("replyTo").is_empty() || x.s("type") == "answer" { "answer" }
+        else if x.s("type") == "question" { "question" } else { "message" };
+    if kind == "answer" && x.s("replyTo").is_empty() {
+        return Err(fail(400, "回答要写明回的是哪一条提问（replyTo）"));
+    }
+    let mut out = content(x, kind)?;
+    if !x.get("basis").nil() && !matches!(x.s("basis"), "confirmed" | "checked" | "guess") {
+        return Err(fail(400, "basis 必须是 confirmed、checked、guess 之一"));
+    }
+    out.set("type", kind);
+    out.set("basis", if kind == "answer" { x.get("basis").clone() } else { V::Null });
+    out.set("via", if matches!(x.s("via"), "ai" | "person") { x.get("via").clone() } else { V::Null });
+    let mut visible = vec![V::from(render::normalized(out.s("summary"), false))];
+    for c in out.a("claims") {
+        visible.push(V::from(render::flat(&format!("{}#{}", c.s("file"), c.s("symbol")))));
+    }
+    out.set("visible", visible);
+    Ok(out)
+}
+
+fn plan(ctx: &V) -> Outcome {
+    // The snapshot is collected only after BEGIN IMMEDIATE. A replay never
+    // consumes quota, even when its first receipt disappeared on the network.
+    let prior = ctx.get("existing");
+    if !prior.nil() {
+        if prior.s("repo_id") != ctx.s("repoId") { return Err(fail(400, "clientId 已用于别的仓库")); }
+        return Ok(obj!("existing":prior.s("id")));
+    }
+    if ctx.get("sender").nil() { return Err(fail(401, "成员不存在")); }
+    let reply = ctx.s("replyTo");
+    let recipients = if !reply.is_empty() {
+        let question = ctx.get("question");
+        if question.s("repo_id") != ctx.s("repoId") || question.s("type") != "question" {
+            let shown: String = render::flat(reply).chars().take(40).collect();
+            return Err(fail(404, format!("找不到提问 {shown}")));
+        }
+        if !ctx.b("recipient") { return Err(fail(403, "只有被问到的人才能回答这条提问")); }
+        if ctx.get("asker").nil() { return Err(fail(404, "找不到提问的人")); }
+        vec![ctx.get("asker").clone()]
+    } else {
+        roster(ctx.a("to"), ctx.get("sender").s("name"), ctx.get("members"))?
+    };
+    if !ctx.s("rejection").is_empty() { return Err(fail(422, ctx.s("rejection"))); }
+    let session_ok = !ctx.s("session").is_empty() &&
+        (ctx.get("owner").nil() || ctx.s("owner") == ctx.get("sender").s("id"));
+    let used = if session_ok { ctx.n("bySession") } else { ctx.n("withoutSession") };
+    let mins = ctx.n("window").saturating_add(30000) / 60000;
+    if used >= ctx.n("limit") {
+        return Err(fail(429, format!("发送太频繁：同一个会话 {mins} 分钟内最多发 {} 条，请稍后再发", ctx.n("limit"))));
+    }
+    if ctx.n("byMember") >= ctx.n("memberLimit") {
+        return Err(fail(429, format!("发送太频繁：同一个人 {mins} 分钟内最多发 {} 条，请稍后再发", ctx.n("memberLimit"))));
+    }
+    let session = if session_ok { ctx.get("session").clone() } else { V::Null };
+    Ok(obj!("session":session, "to":recipients))
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "content" => content(x, x.s("type")),
+        "names" => {
+            let to = roster(x.a("to"), x.s("own"), x.get("members"))?;
+            let names: Vec<V> = to.iter().map(|m| V::from(m.s("name"))).collect();
+            Ok(obj!("names":names))
+        }
+        "prepare" => prepare(x),
+        "plan" => plan(x),
+        _ => Err(fail(400, "unknown message operation")),
+    }
+}

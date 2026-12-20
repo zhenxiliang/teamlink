@@ -16,16 +16,22 @@ remote() { "${SSH[@]}" "$TARGET" "$@"; }
 if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
   echo "注意：工作区有未提交的改动，部署的是最后一次提交。"
 fi
-SHA=$(git -C "$ROOT" rev-parse --short HEAD)
+# 先在本机校验两种平台的内核与 HEAD 的 Rattle 源码；失败时不联系服务器。
+STAGE=$(mktemp -d)
+PART=""
+cleanup() {
+  if [ -n "$PART" ]; then rm -f "$PART"; fi
+  rm -rf "$STAGE"
+}
+trap cleanup EXIT
+node "$ROOT/tools/release.mjs" "$STAGE/teamlink.tar.gz"
+SHA="$(git -C "$ROOT" rev-parse --short HEAD)-$(date -u +%Y%m%d%H%M%S)-$$"
+[ "$(remote 'uname -sm')" = "Linux x86_64" ] || { echo "Rattle 服务器需要 Linux x86-64"; exit 1; }
 echo "== 部署版本 $SHA 到 $TARGET"
 
 # 1. 本服务专用的 Node.js。服务器能上外网就直接下载；不行就从这台电脑下载后传上去。
 if [ "$(remote '~/teamlink/node/bin/node -v 2>/dev/null || true')" != "$NODE_VERSION" ]; then
-  case "$(remote 'uname -m')" in
-    x86_64) ARCH=x64 ;;
-    aarch64 | arm64) ARCH=arm64 ;;
-    *) echo "不支持的服务器架构"; exit 1 ;;
-  esac
+  ARCH=x64
   TARBALL=node-$NODE_VERSION-linux-$ARCH.tar.xz
   URL=https://nodejs.org/dist/$NODE_VERSION/$TARBALL
   # 校验值在这台电脑上取：服务器下载的、这台电脑上传的，都要和它对上才解压
@@ -45,10 +51,9 @@ if [ "$(remote '~/teamlink/node/bin/node -v 2>/dev/null || true')" != "$NODE_VER
     # 下载失败、中途按 Ctrl-C 时，退出前把临时文件删掉，不会越攒越多
     if [ ! -f "$CACHE/$TARBALL" ]; then
       PART="$CACHE/$TARBALL.$$.part"
-      trap 'rm -f "$PART"' EXIT
       curl -fL -o "$PART" "$URL"
       mv "$PART" "$CACHE/$TARBALL"
-      trap - EXIT
+      PART=""
     fi
     # 上传前先在本机校验：缓存坏了就删掉，下次重新下载，不会每次都上传同一份坏文件
     GOT=$( (shasum -a 256 "$CACHE/$TARBALL" 2>/dev/null || sha256sum "$CACHE/$TARBALL") | awk '{ print $1 }')
@@ -61,9 +66,9 @@ if [ "$(remote '~/teamlink/node/bin/node -v 2>/dev/null || true')" != "$NODE_VER
   fi
 fi
 
-# 2. 上传代码：用 git archive 打包这次提交，不会带上 node_modules 和本地数据
+# 2. 上传校验过的不可变包；重复部署不能覆盖正在运行的版本。
 echo "== 上传代码"
-git -C "$ROOT" archive --format=tar HEAD | remote "rm -rf ~/teamlink/releases/$SHA && mkdir -p ~/teamlink/releases/$SHA && tar -x -C ~/teamlink/releases/$SHA"
+remote "set -e; mkdir -p ~/teamlink/releases; mkdir ~/teamlink/releases/$SHA; tar -xz --strip-components=1 -C ~/teamlink/releases/$SHA" < "$STAGE/teamlink.tar.gz"
 
 # 3. 在服务器上安装、切换版本、重启
 remote "bash ~/teamlink/releases/$SHA/deploy/install-server.sh $SHA"

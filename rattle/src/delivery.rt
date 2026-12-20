@@ -1,0 +1,223 @@
+//! One synchronous transition per authenticated delivery. The adapter keeps the
+//! SQLite write lock until every ID actually included has been recorded.
+use crate::{effect, fail, render, Outcome, V};
+use std::collections::{HashMap, HashSet};
+
+const PAGE: usize = 16;
+
+fn retry(attempts: i64, base: i64) -> i64 {
+    let scale = match attempts { 0 | 1 => 1, 2 => 6, 3 => 60, 4 => 360, _ => 2160 };
+    base.saturating_mul(scale)
+}
+
+// The common case (no outstanding receipt or targeted answer) is an implicit
+// identity permutation. Never expand a long queue merely to form its prefix.
+fn select(x: &V, base: i64) -> Vec<usize> {
+    let live: HashSet<i64> = x.a("live").iter().map(V::int).collect();
+    let mut pending = HashSet::new();
+    let mut deferred: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut selected = Vec::new();
+    let key = x.n("here");
+    let cli = x.n("cli");
+    for (i, head) in x.a("queue").iter().enumerate() {
+        // An ordinary row carries only the sender ordinal. The small tuple
+        // [sender, age, attempts, owner, asker] is used for exceptional rows.
+        let from = if head.is_list() { head.at(0).int() } else { head.int() };
+        if !head.at(1).nil() {
+            let owner = head.at(3);
+            if owner.nil() || (owner.int() != key && owner.int() != cli) {
+                if owner.nil() || !live.contains(&owner.int()) { selected.push(i); }
+                continue;
+            }
+            let age = head.at(1).int();
+            if age >= retry(head.at(2).int().max(1), base) {
+                selected.push(i);
+            } else if age < base {
+                pending.insert(from);
+            } else {
+                deferred.entry(from).or_default().push(i);
+            }
+            continue;
+        }
+        let target = head.at(4);
+        if !target.nil() && target.int() != key && live.contains(&target.int()) { continue; }
+        if pending.contains(&from) { continue; }
+        // A correction must not arrive ahead of its own unconfirmed original.
+        if let Some(items) = deferred.remove(&from) { selected.extend(items); }
+        selected.push(i);
+    }
+    selected
+}
+
+fn short_list(sessions: &[V], own: &str, since: i64) -> Vec<V> {
+    // Input is ordered by last activity. First choose online sessions, then
+    // offline ones; both passes keep the storage order for equal timestamps.
+    let mut picked = HashSet::new();
+    let mut result = Vec::new();
+    for active in [true, false] {
+        for row in sessions {
+            let id = row.s("member_id");
+            let online = row.get("ended_at").nil() && row.n("lastSeenMs") >= since;
+            if id == own || online != active || !picked.insert(id) { continue; }
+            result.push(obj!("name":row.s("name"), "tool":row.s("tool"),
+                "lastSeenMs":row.n("lastSeenMs"), "online":online));
+            if result.len() == 8 { return result; }
+        }
+    }
+    result
+}
+
+fn sender(row: &V) -> &str {
+    if row.s("sender_member_id") == "teamlink" { "teamlink 服务器" }
+    else if row.get("sender_name").nil() { "已移出团队的成员" }
+    else { row.s("sender_name") }
+}
+
+fn item(row: &V) -> V {
+    let reply = if row.s("reply_to").is_empty() { V::Null } else {
+        obj!("id":row.s("reply_to"), "question":row.s("question"))
+    };
+    obj!("id":row.s("id"), "type":row.s("type"), "sender":sender(row),
+        "summary":row.s("summary"), "via":row.get("via"), "basis":row.get("basis"),
+        "replyTo":reply, "createdAt":row.s("created_at"))
+}
+
+fn push(batch: &mut render::Batch, row: &V) -> bool {
+    let mut display = item(row);
+    display.set("claims", row.get("claims"));
+    batch.push(&display)
+}
+
+fn deliver(x: &V) -> Outcome {
+    let session = x.get("session");
+    let who = x.get("member");
+    if !session.nil() && session.s("member_id") != who.s("id") {
+        return Err(fail(403, "这个会话号属于别的成员"));
+    }
+    let fresh = session.nil() || session.s("repo_id") != x.s("repoId");
+    let start = x.s("kind") == "start" || fresh;
+    let snapshot = effect("open", obj!("fresh":fresh, "start":start))?;
+    let names = snapshot.a("names");
+    let mut options = x.get("options").clone();
+    options.set("start", start);
+    if start {
+        let team = short_list(snapshot.a("recent"), who.s("id"), x.n("since"));
+        let others: Vec<V> = names.iter().filter(|n| n.str() != who.s("name") &&
+            !team.iter().any(|t| t.s("name") == n.str())).cloned().collect();
+        options.set("others", others);
+        options.set("teammates", team);
+    }
+    let simple = snapshot.has("count");
+    let order = select(&snapshot, x.n("delay"));
+    let total = if simple { snapshot.n("count") as usize } else { order.len() };
+    let mut batch = render::Batch::new(&options, total);
+    let mut ids = Vec::new();
+    let mut items = Vec::new();
+    let mut kinds = Vec::new();
+    let mut resent = Vec::new();
+    'pages: while batch.included < total {
+        let offset = batch.included;
+        let end = total.min(offset + PAGE);
+        let indexes: Vec<V> = (offset..end).map(|i| V::from(if simple { i } else { order[i] })).collect();
+        let rows = effect("page", V::List(indexes))?;
+        if rows.list().len() != end - offset { return Err(fail(500, "送达队列与消息正文不一致")); }
+        for row in rows.list() {
+            if !push(&mut batch, row) { break 'pages; }
+            ids.push(row.get("id").clone());
+            kinds.push(row.get("type").clone());
+            items.push(item(row));
+            if row.n("attempts") > 0 { resent.push(row.get("id").clone()); }
+        }
+    }
+    let text = batch.finish();
+    let response = obj!("text":text.get("text"), "messagesText":text.get("messagesText"),
+        "hasMessages":!ids.is_empty(), "ids":ids, "types":kinds, "items":items,
+        "members":snapshot.get("names"));
+    Ok(obj!("response":response, "resent":resent))
+}
+
+fn answers(x: &V) -> Outcome {
+    let q = x.get("question");
+    if q.s("repo_id") != x.s("repoId") || q.s("type") != "question" {
+        let shown: String = render::flat(x.s("id")).chars().take(40).collect();
+        return Err(fail(404, format!("找不到提问 {shown}")));
+    }
+    if q.s("sender_member_id") != x.s("memberId") {
+        return Err(fail(403, "只能等自己发的提问的回答"));
+    }
+    let rows = x.a("answers");
+    let mut batch = render::Batch::new(x.get("options"), rows.len());
+    let mut items = Vec::new();
+    let mut ids = Vec::new();
+    for row in rows {
+        push(&mut batch, row);
+        items.push(item(row));
+        ids.push(row.get("id").clone());
+    }
+    let online = x.a("asked").iter().any(|p| p.b("online"));
+    Ok(obj!("text":batch.finish().get("text"), "ids":ids, "items":items, "online":online))
+}
+
+fn lookup(x: &V) -> Outcome {
+    let row = x.get("row");
+    let shown: String = render::flat(x.s("id")).chars().take(40).collect();
+    if row.nil() || row.s("repo_id") != x.s("repoId") { return Err(fail(404, format!("找不到通知 {shown}"))); }
+    let self_sent = row.s("sender_member_id") == x.s("memberId");
+    if !self_sent && !x.b("recipient") { return Err(fail(403, "只能查自己发的或者收到的通知")); }
+    if row.s("type") != "question" { return Ok(item(row)); }
+    if !self_sent { return Err(fail(400, format!("{shown} 是别人问你的提问，不是事实"))); }
+    if x.get("latest").nil() { return Err(fail(404, format!("提问 {shown} 还没有回答"))); }
+    Ok(item(x.get("latest")))
+}
+
+// Compile the same renderer to a small set of reusable projections for
+// unbounded, read-only inboxes. Only already-flat text may be bound, once.
+// Anything with claims, control characters or a reply context uses full rows.
+fn layout(x: &V) -> Outcome {
+    let opts = x.get("options");
+    let mut out = render::Batch::new(opts, 0).wrappers();
+    let mut patterns = Vec::new();
+    for style in x.a("styles") {
+        let row = obj!("id":"{id}", "sender":"{sender}", "summary":"{summary}",
+            "type":style.s("type"), "via":style.s("via"), "basis":style.s("basis"));
+        let template = render::entry(&row, 1, 0, opts.b("hints")).replacen("[1]", "[{index}]", 1);
+        patterns.push(V::from(template));
+    }
+    out.set("patterns", patterns);
+    Ok(out)
+}
+
+fn lines(x: &V) -> Outcome {
+    let mut output = Vec::new();
+    for pair in x.a("entries") {
+        let row = pair.at(1);
+        let mut display = item(row);
+        display.set("claims", row.get("claims"));
+        output.push(V::from(render::entry(&display, pair.at(0).int() as usize,
+            row.a("claims").len(), x.b("hints"))));
+    }
+    Ok(V::List(output))
+}
+
+fn inbox(x: &V) -> Outcome {
+    let rows = x.a("rows");
+    if rows.is_empty() {
+        let text = if x.b("all") { "最近 7 天没有收到消息。" } else { "没有还没送到的消息。" };
+        return Ok(obj!("text":text, "count":0));
+    }
+    let mut batch = render::Batch::new(x.get("options"), rows.len());
+    for row in rows { push(&mut batch, row); }
+    Ok(obj!("text":batch.finish().get("text"), "count":rows.len()))
+}
+
+pub fn run(x: &V) -> Outcome {
+    match x.s("action") {
+        "deliver" => deliver(x),
+        "answers" => answers(x),
+        "lookup" => lookup(x),
+        "layout" => layout(x),
+        "lines" => lines(x),
+        "inbox" => inbox(x),
+        _ => Err(fail(400, "unknown mailbox operation")),
+    }
+}

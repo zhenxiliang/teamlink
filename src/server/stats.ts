@@ -4,16 +4,13 @@
 // 只统计消息的元数据；唯一用到正文的是“可能重复的提问”（列出问题的摘录，方便管理员决定该记哪条）。
 
 import { excerpt } from '../shared/render.ts';
-import { grams, similarity } from '../shared/similar.ts';
+import { core } from '../runtime/bridge.ts';
+import { vocabulary } from '../shared/similar.ts';
 import { parseList } from './schema.ts';
 import { SYSTEM_SENDER, type RepoRow, type Store } from './db.ts';
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
-/** 超过这么久还没人回答的提问，单独列出来。 */
-const STALE_MS = DAY;
-/** 两个提问的相似度到这个数就算“可能是同一个问题”。 */
-const REPEAT_SIMILARITY = 0.5;
 const LIST_MAX = 5;
 
 export type BasisKey = 'person' | 'confirmed' | 'checked' | 'guess' | 'none';
@@ -43,13 +40,6 @@ export interface RepoStats {
   repeated: { summary: string; count: number; askers: string[] }[];
 }
 
-function median(xs: number[]): number | null {
-  if (xs.length === 0) return null;
-  const s = [...xs].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-}
-
 /** 一段时长：N 秒、N 分钟、N 小时、N 天。 */
 export function durationText(ms: number): string {
   if (ms < MINUTE) return `${Math.max(0, Math.round(ms / 1000))} 秒`;
@@ -58,64 +48,20 @@ export function durationText(ms: number): string {
   return `${Math.round(ms / DAY)} 天`;
 }
 
-/**
- * 和逐对比较同一个标准（Dice ≥ REPEAT_SIMILARITY），只跳过不可能达标的对。
- * 先处理特征少的问题。先前的问题有 m 个特征，当前问题有 n ≥ m 个：
- * 达标必须共享至少 ceil(阈值 × (m+n)/2) ≥ ceil(阈值 × m) 个。
- * 因此先前的问题只需索引 m - ceil(阈值 × m) + 1 个特征，取最少见的来减少候选。
- * 当前问题用全部特征查，候选仍按原公式复算。密集语料最坏仍可能两两相遇。
- */
+// Rattle 返回按原序排列的连通分量。展示时才取代表问题和提问人。
 export function repeatedQuestions(qs: { summary: string; asker: string }[]): RepoStats['repeated'] {
-  const features = qs.map((q) => grams(q.summary));
-  const frequency = new Map<string, number>();
-  for (const set of features) {
-    for (const key of set) frequency.set(key, (frequency.get(key) ?? 0) + 1);
-  }
-  const parent = qs.map((_, i) => i);
-  const find = (i: number) => {
-    while (parent[i] !== i) {
-      parent[i] = parent[parent[i]];
-      i = parent[i];
-    }
-    return i;
-  };
-  const index = new Map<string, number[]>();
-  const seen = new Uint32Array(qs.length);
-  const order = [...parent].sort((a, b) => features[a].size - features[b].size);
-  for (const i of order) {
-    const set = features[i];
-    if (!set.size) continue;
-    for (const key of set) {
-      for (const j of index.get(key) ?? []) {
-        if (seen[j] === i + 1) continue;
-        seen[j] = i + 1;
-        const a = find(i);
-        const b = find(j);
-        if (a !== b && similarity(features[j], set) >= REPEAT_SIMILARITY) parent[a] = b;
-      }
-    }
-    const count = set.size - Math.ceil(set.size * REPEAT_SIMILARITY) + 1;
-    const rare = [...set].sort((a, b) => frequency.get(a)! - frequency.get(b)!).slice(0, count);
-    for (const key of rare) {
-      const list = index.get(key);
-      if (list) list.push(i);
-      else index.set(key, [i]);
-    }
-  }
-  // 仍按原始时间顺序收组，保证代表问题、提问人顺序和并列时的前五名不变。
-  const groups = new Map<number, number[]>();
-  for (let i = 0; i < qs.length; i++) {
-    const root = find(i);
-    const group = groups.get(root);
-    if (group) group.push(i);
-    else groups.set(root, [i]);
-  }
-  return [...groups.values()]
-    .filter((ids) => ids.length > 1)
-    .map((ids) => ({ summary: qs[ids[0]].summary, count: ids.length, askers: [...new Set(ids.map((i) => qs[i].asker))] }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, LIST_MAX);
+  if (qs.length < 2) return [];
+  const encode = vocabulary();
+  const features = qs.map(q => encode(q.summary));
+  const groups = core<number[][]>('knowledge', { action: 'repeat', features });
+  return groups.map(ids => ({ summary: qs[ids[0]].summary, count: ids.length, askers: [...new Set(ids.map(i => qs[i].asker))] }));
 }
+
+interface Metrics {
+  answered: number; wait: number | null; latency: number | null;
+  unansweredCount: number; stale: number[]; resent: number; basis: RepoStats['basis'];
+}
+const half = (twice: number | null) => twice === null ? null : twice / 2;
 
 /** 一个仓库最近 days 天的统计。 */
 export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats {
@@ -135,24 +81,10 @@ export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats 
       since,
     )
     .map((q) => ({ ...q, asker: name(q.sender_member_id, q.asker) }));
-  const answerTimes: number[] = [];
-  const unanswered: RepoStats['unanswered'] = [];
-  for (const q of questions) {
-    const first = q.first;
-    if (first) answerTimes.push(Date.parse(first) - Date.parse(q.created_at));
-    else if (nowMs - Date.parse(q.created_at) >= STALE_MS) unanswered.push({ asker: q.asker, to: parseList(q.to_names).filter((n): n is string => typeof n === 'string'), summary: q.summary, ageMs: nowMs - Date.parse(q.created_at) });
-  }
-
-  const basis: Record<BasisKey, number> = { person: 0, confirmed: 0, checked: 0, guess: 0, none: 0 };
-  for (const r of store.all<{ via: string | null; basis: string | null; c: number }>(
+  const basis = store.all<{ via: string | null; basis: string | null; c: number }>(
     "SELECT via, basis, COUNT(*) AS c FROM notices WHERE repo_id = ? AND type = 'answer' AND created_at >= ? GROUP BY via, basis",
-    repo.id,
-    since,
-  )) {
-    const key: BasisKey = r.basis === 'guess' ? 'guess' : r.via === 'person' ? 'person' : r.basis === 'confirmed' || r.basis === 'checked' ? r.basis : 'none';
-    basis[key] += r.c;
-  }
-
+    repo.id, since,
+  );
   const messages =
     store.get<{ c: number }>("SELECT COUNT(*) AS c FROM notices WHERE repo_id = ? AND type = 'message' AND created_at >= ? AND sender_member_id != ?", repo.id, since, SYSTEM_SENDER)?.c ?? 0;
   const deliveries = store.all<{ created_at: string; acked_at: string | null; attempts: number }>(
@@ -172,20 +104,23 @@ export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats 
     )
     .map((r) => ({ name: r.name, count: r.count }));
 
+  const metrics = core<Metrics>('knowledge', {
+    action: 'metrics', basis,
+    questions: questions.map(q => {
+      const created = Date.parse(q.created_at);
+      return [nowMs - created, q.first ? Date.parse(q.first) - created : null];
+    }),
+    deliveries: deliveries.map(d => [d.acked_at ? Date.parse(d.acked_at) - Date.parse(d.created_at) : null, d.attempts]),
+  });
   return {
-    repo,
-    since,
-    until,
-    questions: questions.length,
-    answered: answerTimes.length,
-    answerMedianMs: median(answerTimes),
-    unansweredCount: unanswered.length,
-    unanswered: unanswered.slice(0, LIST_MAX),
-    basis,
-    messages,
-    deliveryMedianMs: median(deliveries.filter((d) => d.acked_at).map((d) => Date.parse(d.acked_at as string) - Date.parse(d.created_at))),
-    resent: deliveries.filter((d) => d.attempts > 1).length,
-    askedMost,
+    repo, since, until, questions: questions.length, answered: metrics.answered, answerMedianMs: half(metrics.wait),
+    unansweredCount: metrics.unansweredCount,
+    unanswered: metrics.stale.map(i => {
+      const q = questions[i];
+      return { asker: q.asker, to: parseList(q.to_names).filter((n): n is string => typeof n === 'string'),
+        summary: q.summary, ageMs: nowMs - Date.parse(q.created_at) };
+    }),
+    basis: metrics.basis, messages, deliveryMedianMs: half(metrics.latency), resent: metrics.resent, askedMost,
     repeated: repeatedQuestions(questions),
   };
 }

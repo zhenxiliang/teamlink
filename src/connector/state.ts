@@ -5,7 +5,9 @@
 // 所有写入都先写临时文件再 rename：几条 hook 并行时不会读到写了一半的文件。
 
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { alive, ensureDir, readJson, withLock, writeAtomic } from '../shared/files.ts';
+export { readJson, withLock, tryLock, writeAtomic } from '../shared/files.ts';
 import { dirname, join } from 'node:path';
 import type { Tool } from '../shared/protocol.ts';
 import { MAX_ACKS } from '../shared/protocol.ts';
@@ -15,73 +17,6 @@ import { git, teamlinkHome } from './config.ts';
 export function stateDirOf(root: string): string | null {
   const gitDir = git(root, ['rev-parse', '--absolute-git-dir']);
   return gitDir ? join(gitDir, 'teamlink') : null;
-}
-
-/** AI 工具的沙箱里 .git 是只读的：目录已存在时，macOS 沙箱对 mkdir 也会直接报 EPERM，所以先判断是否存在。 */
-function ensureDir(dir: string): void {
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-}
-
-/** 先写临时文件再 rename 替换。mode 在 rename 之前就设好（启动脚本不能有一瞬间是不可执行的）。 */
-export function writeAtomic(path: string, data: string, mode?: number): void {
-  ensureDir(dirname(path));
-  const tmp = `${path}.tmp-${process.pid}-${randomBytes(3).toString('hex')}`;
-  try {
-    writeFileSync(tmp, data);
-    if (mode !== undefined) chmodSync(tmp, mode);
-    renameSync(tmp, path);
-  } catch (e) {
-    rmSync(tmp, { force: true });
-    throw e;
-  }
-}
-
-/** 读一个 JSON 文件；不存在或者坏了都返回 null。 */
-export function readJson<T>(path: string): T | null {
-  try {
-    return JSON.parse(readFileSync(path, 'utf8')) as T;
-  } catch {
-    return null;
-  }
-}
-
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/** 用 mkdir 当锁（mkdir 是原子的）。锁比 staleMs 还旧，说明拿锁的进程已经没了，接管过来。拿到返回释放函数，拿不到返回 null。 */
-export function tryLock(path: string, staleMs: number): (() => void) | null {
-  ensureDir(dirname(path));
-  for (let i = 0; i < 2; i++) {
-    try {
-      mkdirSync(path);
-      return () => rmSync(path, { recursive: true, force: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    }
-    try {
-      if (Date.now() - statSync(path).mtimeMs <= staleMs) return null;
-      rmSync(path, { recursive: true, force: true });
-    } catch {
-      // 刚好被释放了，再试一次
-    }
-  }
-  return null;
-}
-
-/** 读改写一个本地文件时加锁：等不到锁（最多 waitMs）也照做，宁可偶尔丢一次本地记账，也不能卡住 hook。 */
-export function withLock<T>(path: string, fn: () => T, waitMs = 300): T {
-  const deadline = Date.now() + waitMs;
-  let release = tryLock(path, 5000);
-  while (!release && Date.now() < deadline) {
-    sleepSync(10);
-    release = tryLock(path, 5000);
-  }
-  try {
-    return fn();
-  } finally {
-    release?.();
-  }
 }
 
 // —— 发消息归属的会话：notify、ask、reply 带上它，服务器按会话限流 ——
@@ -151,8 +86,7 @@ export function forgetLastSession(dir: string, tool: Tool, sessionId: string): v
  * 一次发送只解析一次 worktree、读取一次会话列表。10 分钟内还有别的会话时，
  * 分不清发送人在哪个会话里，回答不绑定会话，但补发仍要知道有会话在工作。
  */
-export function sendingState(root: string) {
-  const dir = stateDirOf(root);
+export function sendingState(root: string, dir = stateDirOf(root)) {
   const sessions = dir ? readSessions(join(dir, 'last-session.json')) : [];
   const [first, ...others] = sessions;
   const now = Date.now();
@@ -265,23 +199,47 @@ export function saveNotes(dir: string, notes: FlushNote[]): void {
   writeAtomic(join(dir, 'results', `${Date.now()}-${process.pid}-${randomBytes(3).toString('hex')}.json`), JSON.stringify(notes));
 }
 
-/** 取走全部待交的结果：先 rename 抢到手再读，读完删掉，同一份结果不会交两次。 */
-export function takeNotes(dir: string): FlushNote[] {
+// Hold an exclusive, recoverable claim until stdout has actually drained.
+// A failed emit returns it to the queue. Another hook can reclaim a dead PID;
+// a slow, live hook never loses its file just because a timer elapsed.
+export function claimNotes(dir: string) {
   const sub = join(dir, 'results');
-  if (!existsSync(sub)) return [];
   const notes: FlushNote[] = [];
-  for (const name of readdirSync(sub).filter((f) => f.endsWith('.json')).sort()) {
-    const taken = join(sub, `${name}.taking-${process.pid}`);
-    try {
-      renameSync(join(sub, name), taken);
-    } catch {
-      continue; // 被别的 hook 抢走了
-    }
+  const held: { original: string; taken: string }[] = [];
+  const suffix = `.taking-${process.pid}-${randomBytes(6).toString('hex')}`;
+  if (existsSync(sub)) for (const name of readdirSync(sub).sort()) {
+    const m = /^(.+\.json)(?:\.taking-(\d+)(?:-[a-f0-9]+)?)?$/.exec(name);
+    if (!m || (m[2] !== undefined && alive(Number(m[2])))) continue;
+    const original = join(sub, m[1]);
+    const taken = original + suffix;
+    try { renameSync(join(sub, name), taken); }
+    catch { continue; }
+    held.push({ original, taken });
     const list = readJson<FlushNote[]>(taken);
-    rmSync(taken, { force: true });
-    if (Array.isArray(list)) notes.push(...list.filter((n) => n && typeof n.text === 'string'));
+    if (Array.isArray(list)) {
+      for (const n of list) if (n && typeof n.text === 'string' && (n.kind === 'rejected' || n.kind === 'offline')) notes.push(n);
+    }
   }
-  return notes;
+  let settled = false;
+  function finish(commit: boolean) {
+    if (settled) return;
+    settled = true;
+    let failed: unknown;
+    for (const { original, taken } of held) {
+      try {
+        if (commit) rmSync(taken, { force: true });
+        else renameSync(taken, existsSync(original) ? `${original}.${randomBytes(6).toString('hex')}.json` : original);
+      } catch (e) { failed ??= e; }
+    }
+    if (failed) throw failed;
+  }
+  return { notes, commit: () => finish(true), release: () => finish(false) };
+}
+
+export function takeNotes(dir: string): FlushNote[] {
+  const claim = claimNotes(dir);
+  claim.commit();
+  return claim.notes;
 }
 
 /** 把需要处理的（被退回）留给下一次能输出的 hook，只是告知的直接丢掉（stop、session-end 用）。 */

@@ -10,7 +10,8 @@ teamlink 让它们能互相提问、互相通知，把只有某个人知道的�
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node.js ≥ 23.6](https://img.shields.io/badge/node-%E2%89%A5%2023.6-brightgreen)
 ![Codex | Claude Code](https://img.shields.io/badge/works%20with-Codex%20%7C%20Claude%20Code-black)
-![零运行时依赖](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6%E4%BE%9D%E8%B5%96-0-lightgrey)
+
+**Rattle 业务内核 · Node.js 系统接口**　[架构和实测](docs/architecture.md) · [从旧版升级](docs/upgrade.md)
 
 </div>
 
@@ -99,16 +100,19 @@ AI 开工时收到的样子（一条提问、一条消息，加上队友列表�
 
 ## 快速开始
 
-需要 macOS 或 Linux、git，以及 Codex 或 Claude Code。服务器只要 Node.js 23.6 以上；成员的电脑上没有合适的 Node.js 时，接入脚本会自己下载。
+本版支持 Apple Silicon Mac 和 Linux x86-64（AVX2）。解压包已带两种原生内核，运行时不用安装 Rattle、Docker 或 npm 依赖。服务器需要 Node.js ≥ 23.6，推荐 24。成员端需要 git 和 Codex 或 Claude Code；接入脚本可以补装 Node。
 
 ### 1. 启动服务器
 
-在团队里一台大家都连得上的电脑上运行：
+用本版发布包解压出的 `TeamLink` 目录；从源码开始请先看[开发](#开发)。先在本机试跑：
 
 ```bash
-git clone https://github.com/zhenxiliang/teamlink.git && cd teamlink
-node bin/teamlink-server.js start --host 0.0.0.0
+cd TeamLink
+node bin/check-core.js
+node bin/teamlink-server.js start
 ```
+
+让队友接入时，再选一个大家连得上的地址。例如在可信局域网里，可以停掉刚才的进程，运行 `node bin/teamlink-server.js start --host 0.0.0.0`。
 
 默认端口是 7420（用 `--port` 改），数据放在当前目录的 `.teamlink-server/`（用 `--data` 改）。不加 `--host 0.0.0.0` 时只有本机连得上。服务器不读你们的仓库，不需要 git 权限或 deploy key，也不用 `npm install`。
 
@@ -131,7 +135,7 @@ node bin/teamlink-server.js start --host 0.0.0.0 --port 443 --cert fullchain.pem
 <details>
 <summary>部署到一台 Linux 服务器（不需要 sudo）</summary>
 
-在本机的 teamlink 目录里运行：
+仅适用于 Linux x86-64。需要带 Git 历史的源码工作区、能登录目标机的 SSH 权限，以及[同时匹配当前提交的两种内核](docs/architecture.md#构建与分发)。以下命令会实际修改远端服务器：
 
 ```bash
 deploy/push.sh 用户名@服务器地址 ~/.ssh/你的密钥   # 密钥可以不写
@@ -164,7 +168,7 @@ curl -fsSL http://服务器地址:7420/install.sh | bash -s -- --invite 邀请�
 用 Claude Code 的在末尾加 `--claude`，两个都用的加 `--codex --claude`。`--name` 是队友点名时用的名字。这条命令会：
 
 1. 检查 Node.js。低于 23.6 时下载 Node 24 到 `~/.teamlink/node`（先试 nodejs.org，再试 npmmirror），并核对官方的 SHA256。
-2. 从团队服务器下载连接器到 `~/.teamlink/`，并加进 PATH。
+2. 从团队服务器下载连接器到暂存目录，检查本机内核、源码和随附声明，握手通过后再切换到 `~/.teamlink/`，并加进 PATH。
 3. 加入团队：设备私钥只存在本机。
 4. 按 origin 关联当前仓库。
 5. 装 hook，并在 `AGENTS.md` 里写一段给 AI 看的说明。Claude Code 通过 `CLAUDE.md` 引用这一段。
@@ -302,6 +306,7 @@ teamlink notify --to 小红 --to 大伟 --summary "两个回测入口加了必�
   - 服务器一直拒收的（401、426，或者连续 2 分钟 5xx），提醒 AI 让用户检查；
   - 服务器按 clientId 去重，重发不会出现两条。
 - **顺序**：发件箱里还有没补发完的、会话又开着时，新消息排在它们后面，更正的回答不会比原回答先到。
+- **隔离**：新入队的消息带有本地的服务器、仓库和成员标识。切换团队后，范围不匹配的留在原队列，不签名、不转发。旧文件没有完整标识，切换前先清空积压，见[升级说明](docs/upgrade.md)。
 - **本地存档**：送到的消息都在 `.team/received.md` 里留一份，最新的在前面，回答过的提问会标上“已回答”。AI 怀疑漏了消息时可以去查。
 - **回答给提问的会话**：同一个人开着几个会话时，回答先留给提问的那个会话。
 - **每天备份**：服务器每天把数据库备份一份到数据目录的 `backups/teamlink-年-月-日.db`，保留最近 7 份，不用停服务。备份失败只记一行日志（`backup_failed`），不影响收发。
@@ -334,7 +339,11 @@ teamlink-server policy --remove-domain gitee.com         # 去掉
 
 ## 验证情况
 
-所有测试都在一个真实项目的副本上跑。那是一个量化交易平台，Python 加 TypeScript，约 5 万行。成员都是 Codex（`codex exec`），每人负责一块。测试脚本和日志没有放进这个仓库。
+本版用两种平台的原生内核验证了收发、重发、安装和数据库兼容；对照基准、慢下来的场景、测试边界和复现方法见[架构与验证](docs/architecture.md#验证与性能)。
+
+### 历史项目试验（旧版，不代表本版实测）
+
+以下测试都在一个真实项目的副本上跑。那是一个量化交易平台，Python 加 TypeScript，约 5 万行。成员都是 Codex（`codex exec`），每人负责一块。测试脚本和日志没有放进这个仓库。
 
 | 测试 | 设计 | 结果 |
 | --- | --- | --- |
@@ -369,22 +378,25 @@ teamlink-server policy --remove-domain gitee.com         # 去掉
 
 ## 开发
 
+Apple Silicon Mac 默认用[社区原生版](https://github.com/punnerud/rattle/releases/tag/rattle-native-aarch64-macos-2026-12-20)。准备工具链只需一次。日常编译、测试不调用 Docker，不改系统 PATH。
+
 ```bash
-npm test            # 单元测试和端到端测试，不需要装依赖
-npm install && npm run typecheck
+tools/rattle-mac --prepare     # 已有缓存只校验；首次下载需要 Git、curl、Python 3 和 Xcode 命令行工具
+npm run build                  # 修改 .rt 后编译当前平台，检查并替换本地内核
+npm run check:core             # 版本、摘要和进程握手
+npm test                       # 运行现有内核；使用发布包可直接从这里开始
 ```
 
-代码是 Node.js 直接运行的 TypeScript（`.ts`），不用编译，运行时没有依赖。typescript 和 @types/node 只在类型检查时用。
+在 Linux x86-64 上，将第一条换成 `tools/prepare-linux.sh --prepare`。类型检查用 `npm ci --ignore-scripts && npm run typecheck`。完整 Git 克隆另可运行 `npm run test:compat`，它从本地历史提取旧版本，不下载任何代码。
 
-```text
-src/server/      服务器：HTTP 接口、存储和迁移、送达、团队策略、统计（stats），以及成员用的接入脚本 install.sh
-src/connector/   本地连接器：命令行、hook、安装、发件箱、本地状态和存档、团队事实（facts）、status
-src/shared/      两边共用：协议、注入文字的渲染、内容审核、文字相似度、设备签名、域名白名单
-deploy/          部署到 Linux 服务器的脚本
-test/            单元测试（unit、facts）、端到端测试（e2e-*，按主题分文件，公共部分在 helpers.ts）、管理命令（admin）、备份和日志（ops）
-docs/            升级说明
+也可以直接用本项目的工具编译别的 Rattle 程序：
+
+```bash
+tools/rattle-mac /path/to/main.rt -o /path/to/app
 ```
+
+目录分工和批量打包见[架构说明](docs/architecture.md)。Rattle 采用预览工具链和未证明构建模式；没有形式化验证保证。
 
 ## 许可
 
-[MIT](LICENSE)
+TeamLink 源码遵循 [MIT](LICENSE)。发布包里的原生程序还附有 Rattle 和标准库的许可、版权声明，见 `bin/native/<平台>/NOTICES.txt`。

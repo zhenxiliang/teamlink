@@ -10,6 +10,19 @@ set -euo pipefail
 SERVER="__TEAMLINK_SERVER__"
 NODE_VERSION="v24.21.0"
 DIR="${TEAMLINK_HOME:-${HOME}/.teamlink}"
+TMP=""
+STAGE=""
+LOCK=""
+cleanup() {
+  if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+  if [ -n "$STAGE" ] && [ -e "$STAGE/previous" ] && [ ! -e "${DIR}/app" ]; then
+    mv "$STAGE/previous" "${DIR}/app" || { echo "旧版保留在 $STAGE/previous" >&2; STAGE=""; }
+  fi
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+  if [ -n "$LOCK" ]; then rmdir "$LOCK" || true; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -17,7 +30,12 @@ die() {
   exit 1
 }
 
-# 1. Node.js 23.6 以上（teamlink 直接运行 TypeScript，不需要编译）
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64 | Linux-x86_64) ;;
+  *) die "此 Rattle 版本只提供 Apple Silicon 和 Linux x86-64；未更改原安装" ;;
+esac
+
+# 1. Node.js 23.6 以上；Rattle 内核随连接器下载，不在用户机上现编。
 node_ok() { "$1" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>23||(a===23&&b>=6)?0:1)' >/dev/null 2>&1; }
 NODE=""
 if command -v node >/dev/null 2>&1 && node_ok node; then
@@ -27,14 +45,11 @@ elif [ -x "${DIR}/node/bin/node" ] && node_ok "${DIR}/node/bin/node"; then
 else
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) PLAT=darwin-arm64 ;;
-    Darwin-x86_64) PLAT=darwin-x64 ;;
     Linux-x86_64) PLAT=linux-x64 ;;
-    Linux-aarch64 | Linux-arm64) PLAT=linux-arm64 ;;
     *) die "不支持的系统：$(uname -s) $(uname -m)" ;;
   esac
   FILE="node-${NODE_VERSION}-${PLAT}.tar.gz"
   TMP=$(mktemp -d)
-  trap 'rm -rf "${TMP}"' EXIT
   ok=""
   for BASE in "https://nodejs.org/dist/${NODE_VERSION}" "https://npmmirror.com/mirrors/node/${NODE_VERSION}"; do
     say "下载 Node.js ${NODE_VERSION}：${BASE}/${FILE}"
@@ -59,11 +74,16 @@ say "使用 Node.js $("${NODE}" -v)（${NODE}）"
 
 # 2. 本地连接器：从团队服务器下载，重复运行就是升级
 mkdir -p "${DIR}"
-rm -rf "${DIR}/app.tmp"
-mkdir -p "${DIR}/app.tmp"
-curl -fsSL -m 120 "${SERVER}/download/teamlink.tar.gz" | tar -xz -C "${DIR}/app.tmp" || die "从 ${SERVER} 下载 teamlink 失败"
-rm -rf "${DIR}/app"
-mv "${DIR}/app.tmp" "${DIR}/app"
+STAGE=$(mktemp -d "${DIR}/.teamlink-stage.XXXXXX")
+mkdir "$STAGE/app"
+curl -fsSL -m 120 "${SERVER}/download/teamlink.tar.gz" | tar -xz -C "$STAGE/app" || die "从 ${SERVER} 下载 teamlink 失败"
+# 先让本机对应平台的内核真正握手。缺包、架构不符或进程启动失败都保留现有安装。
+[ -f "$STAGE/app/bin/check-core.js" ] || die "连接器包缺少内核检查程序，原安装没有变动"
+TEAMLINK_RATTLE_BIN= "${NODE}" "$STAGE/app/bin/check-core.js" || die "没有能在这台机器上使用的 Rattle 内核，原安装没有变动"
+mkdir "${DIR}/.install.lock" 2>/dev/null || die "另一个安装进程正在切换版本，请稍后再试"
+LOCK="${DIR}/.install.lock"
+if [ -e "${DIR}/app" ]; then mv "${DIR}/app" "$STAGE/previous"; fi
+mv "$STAGE/app" "${DIR}/app" || die "无法切换到新的连接器"
 say "已安装 teamlink 到 ${DIR}"
 
 # 3. 加进 PATH。Codex 用登录 shell（zsh -lc）执行命令，只读 .zprofile 不读 .zshrc，所以两个都加。

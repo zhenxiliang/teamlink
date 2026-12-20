@@ -40,15 +40,17 @@ export interface InviteRow {
   /** 不为空：这个码是给这个成员再加一台设备用的，不是新成员加入用的。 */
   member_id: string | null;
 }
-/** 没送到的一条（按收件人一行）：清理、移出成员前告诉发送人时用。 */
+// Bounded storage projection: one row per message in the preview, not per recipient.
 export interface UndeliveredRow {
-  id: string;
   repo_id: string;
   sender_member_id: string;
+  sender_name: string;
   type: NoticeType;
   summary: string;
-  created_at: string;
-  recipient: string;
+  date: string;
+  recipients: number;
+  names: string;
+  total: number;
 }
 export interface SessionRow {
   /** 工具:会话号 */
@@ -255,6 +257,12 @@ export class Store {
   devices(): DeviceInfo[] {
     return this.all<DeviceInfo>('SELECT id, member_id, name, created_at FROM devices ORDER BY created_at, rowid');
   }
+  deviceCount(id: string): number {
+    return this.get<{ n: number }>('SELECT count(*) AS n FROM devices WHERE member_id = ?', id)!.n;
+  }
+  deviceInfo(id: string): DeviceInfo | undefined {
+    return this.get<DeviceInfo>('SELECT id, member_id, name, created_at FROM devices WHERE id = ?', id);
+  }
   /** 吊销设备：删掉它的公钥，这台设备的请求从此验不过签名。返回删了几台（0 或 1）。 */
   removeDevice(id: string): number {
     return this.run('DELETE FROM devices WHERE id = ?', id);
@@ -378,13 +386,30 @@ export class Store {
    * 还没确认送到的收件记录（where 是对 n、r 的条件），带收件人的名字，按创建时间。
    * 只看发送人还在的：系统消息、已经移出的成员发的，没有人可以告诉。
    */
-  undelivered(where: string, ...params: unknown[]): UndeliveredRow[] {
+  undelivered(scope: 'member' | 'expired', key: string): UndeliveredRow[] {
+    const where = scope === 'member' ? 'r.member_id = ?' : 'n.created_at < ?';
+    // Count all messages, limit each preview to five and each name list to
+    // three. Join the bodies only after the limits so fan-out cannot copy
+    // thousands of identical strings into JavaScript.
     return this.all<UndeliveredRow>(
-      `SELECT n.id, n.repo_id, n.sender_member_id, n.type, n.summary, n.created_at, m.name AS recipient
-       FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
-       WHERE r.acked_at IS NULL AND n.sender_member_id IN (SELECT id FROM members) AND ${where}
-       ORDER BY n.created_at, n.rowid, r.rowid`,
-      ...params,
+      `WITH pending AS (
+         SELECT n.rowid AS ord, n.repo_id, n.sender_member_id, n.created_at, m.name,
+                row_number() OVER (PARTITION BY n.rowid ORDER BY r.rowid) AS slot
+         FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
+         WHERE r.acked_at IS NULL AND ${where}
+       ), grouped AS (
+         SELECT ord, repo_id, sender_member_id, created_at, count(*) AS recipients,
+                json_group_array(name ORDER BY slot) FILTER (WHERE slot <= 3) AS names
+         FROM pending GROUP BY ord
+       ), preview AS (
+         SELECT *, count(*) OVER owner AS total,
+                   row_number() OVER (owner ORDER BY created_at, ord) AS position
+         FROM grouped WINDOW owner AS (PARTITION BY sender_member_id, repo_id)
+       )
+       SELECT p.repo_id, p.sender_member_id, m.name AS sender_name, p.total, p.names, p.recipients,
+              substr(p.created_at, 1, 10) AS date, n.type, n.summary
+       FROM preview p JOIN notices n ON n.rowid = p.ord JOIN members m ON m.id = p.sender_member_id
+       WHERE p.position <= 5 ORDER BY p.sender_member_id, p.repo_id, p.position`, key,
     );
   }
 

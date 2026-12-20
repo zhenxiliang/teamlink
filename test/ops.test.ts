@@ -116,3 +116,23 @@ test('部署脚本：run.sh 每小时调一次日志轮转，后台循环先关�
   const loop = script.slice(script.indexOf('flock -n 9'), script.indexOf('trap '));
   assert.match(loop, /\(\n {2}exec 9>&-\n {2}while true; do\n {4}"\$BASE\/app\/deploy\/rotate-log\.sh" "\$BASE\/server\.log" \|\| true\n {4}sleep 3600\n/);
 });
+
+test('备份：两个进程共用数据目录时，后到者不能删除先到者写好的临时文件', t => {
+  const dir = join(tmp, 'backup-two-writers');
+  const first = openEngine(dir, { log() {} });
+  const second = openEngine(dir, { log() {} });
+  t.after(() => { first.store.db.close(); second.store.db.close(); });
+  first.store.clock = second.store.clock = () => Date.parse('2026-03-01T10:00:00Z');
+  const backup = first.store.backupTo.bind(first.store);
+  t.mock.method(first.store, 'backupTo', (path: string) => {
+    backup(path);
+    assert.equal(second.backup(), null, '另一写入者仍在处理今天的备份');
+    assert.ok(existsSync(path));
+  });
+  const file = first.backup();
+  assert.ok(file);
+  assert.equal(second.backup(), null);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok'); }
+  finally { db.close(); }
+});

@@ -37,7 +37,7 @@ AI 常用
 
 /** 等标准输出里排着的内容都写出去。 */
 function flushed(): Promise<void> {
-  return new Promise((ok) => process.stdout.write('', () => ok()));
+  return new Promise((ok, fail) => process.stdout.write('', error => error ? fail(error) : ok()));
 }
 
 async function readStdin(): Promise<string> {
