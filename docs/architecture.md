@@ -1,94 +1,80 @@
-# TeamLink 的 Rattle 架构
+# TeamLink：一套业务规则，两种运行方式
 
-这版把“应该怎么处理消息”移到 Rattle，把“怎么跟操作系统打交道”留给 Node.js。一台机器只要有 Node.js 和对应平台的内核就能运行；不用启动另一台服务，也不用启动 Docker。公开命令、HTTP v2 和 SQLite 结构版本 3 保持不变。
+团队的需求是问到可靠的答案，而不只是转发消息。设计上把三件事分开：**谁还需要回答、哪个版本可以做依据、消息有没有交给工具**。三个问题读同一份数据，但不能拿其中一个状态冒充另一个。
 
-## 日常使用
-
-- **只想运行**：在解压出的 `TeamLink` 里运行 `node bin/check-core.js`，然后 `node bin/teamlink-server.js start`。默认只监听本机；首次使用见[快速开始](../README.md#快速开始)。
-- **在 Apple Silicon Mac 上开发**：第一次用 `tools/rattle-mac --prepare` 准备[社区版](https://github.com/punnerud/rattle/releases/tag/rattle-native-aarch64-macos-2026-12-20)。以后改了 `.rt` 就 `npm run build`，然后 `npm test`。只改 Node 代码不用重编。已缓存时，编译无需下载或连接 Docker。
-- **用同一套工具写其他程序**：在本目录执行 `tools/rattle-mac /path/to/main.rt -o /path/to/app`。支持同目录的模块，也可传入 `.crates` 清单。编译器不自动改登录脚本或替换系统命令。
-
-## 一条消息从哪里走
+## 运行边界
 
 ```text
-发送端 CLI / hook
-  ├─ Rattle：校验参数、查重、决定发出还是排队、处理重试和等待
-  └─ Node：读本地状态、用设备密钥签名、发送原有 HTTP v2 请求
-           ↓
-服务器 HTTP / TLS → 验签与防重放 → Rattle 检查协议和业务规则
-           ↓
-SQLite 事务：读取当前状态 → 生成发送或送达计划 → 校验计划 → 写入
-           ↓
-接收端 hook → 输出成功 → 保存待确认编号 → 下次请求确认
+                    Rattle 命令与业务规则
+            参数、来源、待答、查重、送达、重试、确认
+                  /                     \
+      Apple Silicon 主程序             兼容宿主
+      进程内 Port 接口                  本地管道 Port 接口
+      Rattle 客户端及服务               TypeScript 客户端及服务
+      Swift → macOS SDK                Node.js 系统库
+                  \                     /
+           签名 HTTP v2 · 共用契约和 SQLite 查询
 ```
 
-Rattle 在本地以子进程运行，不开放网络端口。服务端复用进程，连接器需要跨网络等待时使用独立的短生命周期通道。没有在后台另装一个常驻服务。程序无法启动或握手失败时会明确报错，不会偷偷退回另一套业务实现。
+- [domain.rt](../rattle/src/domain.rt) 规定可请求的操作，命令拿到的是本次调用的接口，不持有全局身份、工作区或数据库。Mac 经 [app.rt](../native/app.rt) 直接调用，兼容宿主经 [main.rt](../rattle/src/main.rt) 和 [bridge.ts](../src/runtime/bridge.ts) 交换请求。Mac 运行成品时没有 Node 进程，也不启动另一个业务内核。
+- 共享源文件采用 Rattle 的 `#![dialect(Rust)]` 方言。Mac 主程序不读取或解释 TypeScript。构建工具把[路由、用法和内容规则](../src/shared/contracts/)与 [SQL](../src/server/sql/) 嵌入程序，兼容端读取同一份文件，减少两端分别维护的规则。
+- [platform.rt](../native/platform.rt) 是唯一的 Mac 外部函数边界。这里仍有 [Swift 适配层](../native/macos/)：文件、Git、Unicode、系统网络、CryptoKit、Security 和 SQLite。没有自制签名算法或新的 npm 生产依赖。保留 TypeScript 是为了 Linux 和历史部署，不是 Mac 程序的运行要求。
 
-| 职责 | 代码入口 |
-| --- | --- |
-| 命令、等待回答、重试和 hook 状态转换 | [command.rt](../rattle/src/command.rt)、[outgoing.rt](../rattle/src/outgoing.rt)、[hook.rt](../rattle/src/hook.rt) |
-| 消息规则、成员决定、送达顺序、显示和字节预算 | [message.rt](../rattle/src/message.rt)、[service.rt](../rattle/src/service.rt)、[delivery.rt](../rattle/src/delivery.rt)、[render.rt](../rattle/src/render.rt) |
-| 事实来源、查重、重复问题分组 | [facts.rt](../rattle/src/facts.rt)、[knowledge.rt](../rattle/src/knowledge.rt) |
-| 内部消息入口和编解码 | [main.rt](../rattle/src/main.rt)、[value.rt](../rattle/src/value.rt) |
-| 子进程、管道和发行校验 | [src/runtime](../src/runtime/) |
-| SQLite、路由、备份、管理与打包 | [src/server](../src/server/) |
-| Git、安装、文件、终端、网络和本地状态 | [src/connector](../src/connector/) |
+## 一次提问怎么走
 
-这不是全 Rattle 单文件程序。Node 还承担签名、内容审核中的 Unicode 正则、兼容旧命令的参数处理、系统管理和本地存储策略。保留现有 Node 标准库和锁文件，没有引入新的 npm 生产依赖。`#![dialect(Rust)]` 是这里使用的 Rattle 源码方言；构建入口调用 Rattle 工具链。
+1. **发出前。** [command.rt](../rattle/src/command.rt) 处理提问、回答、等候与事实归档。[knowledge.rt](../rattle/src/knowledge.rt) 先找已有事实。发送时在本机校验参数，队列保存独立的 `clientId` 与本地路由信息。
+2. **断网和回执丢失。** [queue.rt](../native/queue.rt) 在当前工作区顺序落盘，使用同一编号重试。补发前核对服务器、仓库和成员；只在有完整回执时移除已发原件。历史无身份标签的文件只能按已有仓库字段核对，切换成员前应清理或迁出旧队列。未授权、不可用和消息本身不合规是三种处置，不应全当作掉线。
+3. **服务端。** [api.rt](../native/api.rt) 从已验证的设备推导成员；签名覆盖方法、完整路径、时间和请求体摘要。使用进程内有界防重放窗口，服务重启会清空，不能替代持久化幂等。HTTP/1.1 一条连接处理一条定长请求，限制并发连接、请求头和正文；外部监听要求 TLS。网络回调不直接访问数据库。
+4. **写入。** [dispatch.rt](../native/dispatch.rt) 和 [db.rt](../native/db.rt) 以单写事务核对重复编号、问题归属、收件人及限额。消息、收件关系一起提交。SQLite 预编译语句复用，动态值只通过绑定传递。事务内不等网络。注册设备与消耗邀请码也在同一个事务里。
+5. **交付。** [pickup.rt](../native/pickup.rt) 先读轻量引用再按需读正文。[delivery.rt](../rattle/src/delivery.rt) 决定回答归属、排序和输出预算。[events.rt](../native/events.rt) 只有标准输出成功后才交接确认编号、设置 Stop 标记。未确认的消息可以重投；不能承诺人只看到一次。
+6. **复用。** [facts.rt](../rattle/src/facts.rt) 把依据、具体回答号、引用的提问和记录者写进 Markdown。回答号锁定原文，提问号在线时查最新；明确拒绝或无权限不使用离线替代。只有主动 `fact` 才会改内容，不会由收件或复查自动写仓库。
 
-## 需要保持的约束
+## 只读视图
 
-1. **写入只有一次提交机会。** 服务器用 `BEGIN IMMEDIATE` 固定读写范围。内核可以按操作名请求有限的读写，由适配器检查成员、仓库、编号和页大小，不接收任意 SQL。事务中不等网络；管道中断时回滚，不自动重放写操作。重发用原 `clientId` 去重。
-2. **交出去不等于已确认。** 一次最多渲染 8,000 个 UTF-8 字节；只有实际进入正文的编号才记成交出。终端失败不记确认，退回提示可下次再交。单次最多带 200 个回执。对没有确认功能的旧连接器保留旧语义。服务端没收到确认可能重发，所以不是“严格只显示一次”。
-3. **离线数据有归属。** 新入队记录带服务器、仓库和成员标识，换团队不替它签名；回到原环境还能按原号补发。用有序编号和原子写入避免并发覆盖。旧队列、换机和降级的处理见[升级说明](upgrade.md)。
-4. **内核不用设备私钥。** 进程只接收本次任务字段，默认不继承父进程环境。Mac 用系统沙箱限制网络、写入和对用户文件的访问；Linux 进程没有相同的系统级沙箱。内部 ABI 为 1，单帧上限 64 MiB，输入嵌套有界，超出限制返回错误；不能把它当作无限大的队列服务。
-5. **发布与数据分离。** 同一份服务进程合并并发的连接器打包请求，失败不缓存。只打包运行所需的文件，不提供编译器、构建缓存、数据库或工作区。编译时使用相对源码位置，归档去除本机账户和扩展属性；Mac 用系统 bsdtar，Linux 用 GNU tar。安装器先在暂存目录核验，在切换失败时恢复旧应用目录。升级前仍需备份数据。
+- [pending.sql](../src/server/sql/pending.sql)：按提问与收件人成对判断。只有该收件人答了才结清，按方向和时间稳定翻页。移除的成员不占待答列表。
+- [replies.sql](../src/server/sql/replies.sql)：从当前成员、本项目的提问开始，按提问和回答者分组。只把分页后的正文送回。最新版本按实际写入顺序选，不靠随机编号，也不依赖同毫秒内的时钟顺序。最新一版是推测时仍需核实。
+- [thread.sql](../src/server/sql/thread.sql)：既检查起始消息，也检查所属原问题的可见性。原问题下展示总条数和最近 20 条回答，发起人看到各收件人状态，其他人不看到彼此的收件关系。
+- [provenance.rt](../rattle/src/provenance.rt) 和 [sources.sql](../src/server/sql/sources.sql)：本机每页最多 50 项，合并重复回答号，一次请求查相同回答者在同一问题上的后续版本。不传事实标题、文件路径或正文。无权查看与不存在返回相同的空结果。`current` 只表示未发现后续回答，不保证事实仍然正确。
 
-## 为什么积压时更快
-
-- 等一个回答时，按问题编号查回答索引，不再把整箱无关消息拿出来。
-- 普通队列先取数量和前缀；有重发、指定会话、纠正等特例时先传短引用、再按需取正文，每次最多 16 条。收件箱的普通行套用内核给出的格式；控制字符、回答、声明等交回完整渲染路径。
-- 统计相似问题时用低频特征筛出候选，再按原相似度判断和合并；用朴素实现对照，不用近似检索替换判定。
-- 相应代价是跨进程通信，队列很小时，原来极短的查询反而会慢一点。
+接口都是签名后的 GET：`/api/v2/pending`、`/api/v2/replies`、`/api/v2/thread`、`/api/v2/sources`。读取没有送达副作用。历史服务器缺少接口、断网或响应不完整时，不把失败解释为零待办。多次翻页不锁定整个数据库；期间有新消息时请重新加载第一页。
 
 ## 验证与性能
 
-基准是 [0.3.0 的 4f208b2](https://github.com/zhenxiliang/teamlink/commit/4f208b27ab86e45cc29a307de2d32a406b543de8)。同一台 Apple Silicon Mac，Node 24.21.0、SQLite 3.53.4。每轮交替先后顺序，各场景先跑 3 次预热，再做 11～25 次带结果断言的测量。下表为 3 轮中位数的中位数，单位毫秒，越小越好。[各轮结果及 p95](benchmarks.json)
+下表为真实 CLI 子进程的墙钟耗时，单位毫秒。每格是**中位数 / p95**。同一台 Apple Silicon Mac，macOS 26.6，Node 24.21.0，同一台本机原生测试服务器，分别用 [0.3.0 原版](https://github.com/zhenxiliang/teamlink/commit/4f208b27ab86e45cc29a307de2d32a406b543de8)、当前兼容版和当前原生客户端。每轮轮换先后顺序，每个场景每个客户端预热 3 次、计时 21 次，报告 3 轮对应统计量的中位数。[实测数据](native-benchmarks.json) · [测量程序](../native/test/latency.py)
 
-| 场景 | 原版 | Rattle 版 |
-| --- | ---: | ---: |
-| 空队列，等回答 | 0.0127 | 0.1235 |
-| 空队列，活动检查 | 0.0115 | 0.1800 |
-| 5,000 条积压，回答未到 | 21.6578 | 0.1061 |
-| 5,000 条积压，回答已到 | 22.4032 | 0.2201 |
-| 5,000 条积压，首批送达 | 23.8544 | 6.3980 |
-| 5,000 条积压，混合队列 | 22.6162 | 12.6874 |
-| 5,000 条积压，等待前批回执 | 24.9471 | 8.5894 |
-| 5,000 条消息加 1 条回答，读收件箱 | 41.0273 | 17.3715 |
-| 2,500 个问题，稀疏分组 | 277.6394 | 32.2265 |
-| 2,500 个问题，密集分组 | 363.1869 | 35.7345 |
-| 离线 hook，冷启动 | 49.504 | 47.671 |
-| 离线通知，冷启动并写盘 | 67.288 | 68.550 |
+| 场景 | 原版 TS | 兼容宿主 | Mac 原生 |
+|---|---:|---:|---:|
+| 本地查事实 | 42.697 / 44.728 | 93.393 / 97.831 | 16.905 / 18.959 |
+| 空收件箱 | 58.155 / 64.220 | 67.897 / 73.372 | 23.151 / 25.111 |
+| 已有会话，空事件 | 72.739 / 89.604 | 81.334 / 101.601 | 29.982 / 39.880 |
+| 退避中的空事件 | 44.971 / 47.973 | 52.057 / 56.549 | 19.451 / 22.176 |
+| 断网通知入队 | 80.628 / 83.888 | 58.837 / 63.024 | 20.758 / 21.558 |
 
-前十项用内存 SQLite，不计建库和还原状态的时间；最后两项在临时 Git 工作区启动真实 CLI，处于断网退避状态。不是公网端到端延迟或生产吞吐量。不能据此认为所有任务都加速，也不能把差异只归因于语言。
+加速不是“换个语言就快”。初版原生适配在每次查 Git 时等待进程轮询，反而慢过原版。改为进程结束通知后，再用同一机器做交替测量。表里包含启动、Git、读写和本机网络开销，**不是公网延迟、正式负载吞吐或所有平台的结论**。兼容宿主在部分短调用上仍慢过原版。两个 Node 客户端的入口文件相同，区别在入口加载的实现与源码版本。
 
-在带完整历史的工作区复现（`../original` 应是上述原版源码）：
-
-```bash
-npm ci --ignore-scripts
-npm run typecheck
-npm test
-npm run test:compat
-node bench/compare.mjs ../original 3
-```
-
-- macOS ARM64 原生及 Linux x86-64 隔离容器各 148 项通过、0 失败、1 跳过。缺少更早的 `92ad48a` 对应历史提交，未把该跨代测试算作通过。
-- 另用 0.1.0、0.2.0、0.3.0 的真实代码分别互换新旧客户端和服务器，对照 6 组收发。3 份旧库升级后各保留 2 个成员、3 条已送达、1 条待送达；0.3.0 可重新打开升级后的库。64 组固定种子的混合队列逐项对比顺序、内容、结构化字段及回执。
-- Linux 测试环境是 Apple Silicon 上的 amd64 容器，不是独立的 x86 服务器压测。没有运行生产部署、远端 GitHub Actions 或真人团队验收。
+另有 [SQL 对照](../native/test/views.py)：用固定随机种子构造 30 人、4 个仓库、48,000 个问题、合计 107,743 条通知，逐项对照独立计算的待答、回答版本、来源和分页。只增设提问的局部覆盖索引，限制连接顺序，不为每条正文建额外索引。SQLite 结构版本仍是 3。
 
 ## 构建与分发
 
-- **Mac**：[社区原生版](https://github.com/punnerud/rattle/releases/tag/rattle-native-aarch64-macos-2026-12-20)，固定提交 `07a12b43d647f6d9bffb1625e9fc3f532fa7367e`。`tools/rattle-mac --check` 验证缓存；`RATTLE_MAC_HOME` 可指定已有工具链。构建需要 Apple Silicon、Python 3、Git、curl 和 Xcode 命令行工具。
-- **Linux**：仅在 Linux x86-64 构建机上准备 `tools/prepare-linux.sh --prepare`，再 `npm run build`。需要 Git、curl、tar、zstd 和 sha256sum。使用[上游源码](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) 与[对应的社区预编译工具](https://github.com/Abreto/rattle-prebuilt/releases/tag/build-3237c1496)。脚本固定提交、压缩包及编译器摘要。不要把 Mac 产物改名冒充 Linux 版。
-- **合包**：在两个平台从同一份源码构建，将各自的 `bin/native/darwin-arm64` 和 `bin/native/linux-x64` 目录放入同一 Git 工作区，各含 `teamlink-core`、`manifest.json` 和 `NOTICES.txt`。运行 `node tools/release.mjs ../teamlink-rattle.tar.gz`，生成新文件，不覆盖同名文件。只打包 Git HEAD 的源码和与之匹配的内核，不包括未提交修改。只跑一个平台时不需要合包。
-- **信任边界**：编译器来自社区，开发工具只留在构建机；不随成品分发。摘要用于核对下载内容和防止误配，并非发行者签名。两端采用 `--unproved`，清单标明 `proved: false`；没有形式化证明。部署时仍应使用可信分发渠道并先在隔离环境验证。
+1. Mac 日常：按 [README](../README.md#开发) 用 `tools/rattle-mac --prepare`、`tools/build-native`。编译器固定在[社区 ARM64 发布](https://github.com/punnerud/rattle/releases/tag/rattle-native-aarch64-macos-2026-12-20)及源码提交 `07a12b43d647f6d9bffb1625e9fc3f532fa7367e`。工具链只留在构建端，构建模式为 `--unproved`，未做形式化验证。
+2. 小包：`tools/package-mac ../teamlink-macos-arm64.tar.gz`。只含可执行程序、校验清单、许可和声明、快速开始、示例。不带服务器数据、编译器、Node 和用户身份。
+3. 兼容端：Node ≥ 23.6。Mac 仍用社区原生工具链；Linux x86-64 先在对应环境运行 `tools/prepare-linux.sh --prepare`。执行 `npm run build`、`node bin/check-core.js`。类型检查使用已有锁文件 `npm ci --ignore-scripts && npm run typecheck`。旧的内核性能和分发方式另见[兼容宿主记录](portable-architecture.md)。
+4. 完整包：从同一份源码分别构建 `bin/native/darwin-arm64` 和 `bin/native/linux-x64` 后，在 Mac 上运行 `node tools/release.mjs ../teamlink-full.tar.gz --with-mac`。它按 Git HEAD 打包并在暂存目录核验三套产物。原生程序使用本地签名，不等同 Apple 公证。
+
+## 复测
+
+```sh
+./tools/build-native --check
+./tools/体验.command
+python3 -B native/test/standalone.py
+python3 -B native/test/invariants.py
+python3 -B native/test/views.py --questions 48000
+# 以下仅为兼容与互操作验证，需要 Node 和对应平台的 Rattle 内核
+npm test
+node native/test/interop.mjs
+node native/test/interop.mjs --native-server
+node tools/compatibility.mjs --mac
+python3 -B native/test/latency.py --compat --original /path/to/0.3.0
+```
+
+交叉测试需要完整 Git 历史。在临时目录用真实 0.1.0、0.2.0、0.3.0 版本验证两端收发及数据库升级；另与 0.3.0 对照 64 个确定性送达样本。互操作测试会故意中断一次收件人写入，检查事务回滚，出现 `fixture: write interrupted` 是该场景预期的服务端诊断。独立测试只建本机临时身份和仓库，不会安装真实客户端。

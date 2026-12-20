@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Produce the small Mac-only distribution; never resolve or bundle Node."""
+import argparse
+import gzip
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import tarfile
+
+ROOT=Path(__file__).resolve().parents[1]
+BIN=ROOT/'bin/standalone/darwin-arm64'
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output',type=Path,help='new .tar.gz path (must not exist)')
+    dest=parser.parse_args().output
+    if dest.exists() or dest.is_symlink() or not dest.name.endswith('.tar.gz'):
+        parser.error('specify a new .tar.gz file')
+    subprocess.run([ROOT/'tools/build-native','--check'],cwd=ROOT,check=True)
+    sources={'teamlink':BIN/'teamlink','manifest.json':BIN/'manifest.json','NOTICES.txt':BIN/'NOTICES.txt',
+             'LICENSE':ROOT/'LICENSE','快速开始.md':ROOT/'docs/mac.md','体验.command':ROOT/'tools/体验.command'}
+    # A fixed order, owner and timestamp keep local identities and absolute
+    # build paths out of the archive. Refuse symlinks and overwrite attempts.
+    out=BytesIO()
+    payload={}
+    with gzip.GzipFile(fileobj=out,filename='',mode='wb',mtime=0) as zipped:
+        with tarfile.open(fileobj=zipped,mode='w|',format=tarfile.USTAR_FORMAT) as tar:
+            for name,source in sources.items():
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError('Missing input or symlink: '+str(source))
+                info=tarfile.TarInfo('TeamLink-Mac/'+name)
+                data=source.read_bytes()
+                info.size=len(data)
+                info.mode=0o755 if name in ('teamlink','体验.command') else 0o644
+                payload[info.name]=(info.mode,hashlib.sha256(data).hexdigest())
+                tar.addfile(info, BytesIO(data))
+    with dest.open('xb') as f:
+        f.write(out.getvalue())
+    recorded={}
+    with tarfile.open(dest,mode='r:gz') as archive:
+        for item in archive:
+            if not item.isfile() or item.name in recorded: raise ValueError('unexpected entry')
+            recorded[item.name]=(item.mode,hashlib.sha256(archive.extractfile(item).read()).hexdigest())
+    if recorded!=payload: raise ValueError('archive verification failed')
+    print(dest, dest.stat().st_size, hashlib.sha256(dest.read_bytes()).hexdigest(), len(recorded),'verified files')
+
+
+if __name__=='__main__':
+    main()

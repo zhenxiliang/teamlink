@@ -1,0 +1,333 @@
+{
+  "measurement": "real CLI wall time, milliseconds; same native loopback server; median across 3 series of per-series medians and p95",
+  "baseline": "4f208b27ab86e45cc29a307de2d32a406b543de8",
+  "build": "60ec7e19e466c13f56051360b8860f4d63e8f3f6",
+  "results": {
+    "facts": {
+      "original": {
+        "median_ms": 42.697,
+        "p95_ms": 44.728
+      },
+      "compat": {
+        "median_ms": 93.393,
+        "p95_ms": 97.831
+      },
+      "native": {
+        "median_ms": 16.905,
+        "p95_ms": 18.959
+      },
+      "median_reduction_pct": 60.4
+    },
+    "inbox": {
+      "original": {
+        "median_ms": 58.155,
+        "p95_ms": 64.22
+      },
+      "compat": {
+        "median_ms": 67.897,
+        "p95_ms": 73.372
+      },
+      "native": {
+        "median_ms": 23.151,
+        "p95_ms": 25.111
+      },
+      "median_reduction_pct": 60.2
+    },
+    "hook": {
+      "original": {
+        "median_ms": 72.739,
+        "p95_ms": 89.604
+      },
+      "compat": {
+        "median_ms": 81.334,
+        "p95_ms": 101.601
+      },
+      "native": {
+        "median_ms": 29.982,
+        "p95_ms": 39.88
+      },
+      "median_reduction_pct": 58.8
+    },
+    "backoff": {
+      "original": {
+        "median_ms": 44.971,
+        "p95_ms": 47.973
+      },
+      "compat": {
+        "median_ms": 52.057,
+        "p95_ms": 56.549
+      },
+      "native": {
+        "median_ms": 19.451,
+        "p95_ms": 22.176
+      },
+      "median_reduction_pct": 56.7
+    },
+    "queue": {
+      "original": {
+        "median_ms": 80.628,
+        "p95_ms": 83.888
+      },
+      "compat": {
+        "median_ms": 58.837,
+        "p95_ms": 63.024
+      },
+      "native": {
+        "median_ms": 20.758,
+        "p95_ms": 21.558
+      },
+      "median_reduction_pct": 74.3
+    }
+  },
+  "series": [
+    {
+      "runs": 21,
+      "warmup": 3,
+      "machine": "arm64",
+      "system": "26.6",
+      "cli_sha256": {
+        "native": "563a59cb3e16ab6b68a0067c0ef3022bf7747556ce4e52c7118bfe075a4acdc2",
+        "compat": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84",
+        "original": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84"
+      },
+      "results": {
+        "facts": {
+          "native": {
+            "median_ms": 23.946,
+            "p95_ms": 27.359
+          },
+          "compat": {
+            "median_ms": 130.867,
+            "p95_ms": 142.109
+          },
+          "original": {
+            "median_ms": 60.279,
+            "p95_ms": 65.928
+          }
+        },
+        "inbox": {
+          "native": {
+            "median_ms": 33.947,
+            "p95_ms": 44.321
+          },
+          "compat": {
+            "median_ms": 100.379,
+            "p95_ms": 110.618
+          },
+          "original": {
+            "median_ms": 88.324,
+            "p95_ms": 95.667
+          }
+        },
+        "hook": {
+          "native": {
+            "median_ms": 34.896,
+            "p95_ms": 43.843
+          },
+          "compat": {
+            "median_ms": 95.259,
+            "p95_ms": 107.868
+          },
+          "original": {
+            "median_ms": 84.214,
+            "p95_ms": 97.92
+          }
+        },
+        "backoff": {
+          "native": {
+            "median_ms": 20.994,
+            "p95_ms": 24.04
+          },
+          "compat": {
+            "median_ms": 57.818,
+            "p95_ms": 60.418
+          },
+          "original": {
+            "median_ms": 48.015,
+            "p95_ms": 53.226
+          }
+        },
+        "queue": {
+          "native": {
+            "median_ms": 22.586,
+            "p95_ms": 33.501
+          },
+          "compat": {
+            "median_ms": 61.018,
+            "p95_ms": 103.261
+          },
+          "original": {
+            "median_ms": 86.508,
+            "p95_ms": 129.59
+          }
+        }
+      }
+    },
+    {
+      "runs": 21,
+      "warmup": 3,
+      "machine": "arm64",
+      "system": "26.6",
+      "cli_sha256": {
+        "native": "563a59cb3e16ab6b68a0067c0ef3022bf7747556ce4e52c7118bfe075a4acdc2",
+        "compat": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84",
+        "original": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84"
+      },
+      "results": {
+        "facts": {
+          "native": {
+            "median_ms": 16.905,
+            "p95_ms": 18.959
+          },
+          "compat": {
+            "median_ms": 91.382,
+            "p95_ms": 97.831
+          },
+          "original": {
+            "median_ms": 42.697,
+            "p95_ms": 44.728
+          }
+        },
+        "inbox": {
+          "native": {
+            "median_ms": 23.151,
+            "p95_ms": 24.272
+          },
+          "compat": {
+            "median_ms": 67.331,
+            "p95_ms": 73.372
+          },
+          "original": {
+            "median_ms": 58.081,
+            "p95_ms": 62.741
+          }
+        },
+        "hook": {
+          "native": {
+            "median_ms": 29.982,
+            "p95_ms": 39.88
+          },
+          "compat": {
+            "median_ms": 81.334,
+            "p95_ms": 101.601
+          },
+          "original": {
+            "median_ms": 72.739,
+            "p95_ms": 89.604
+          }
+        },
+        "backoff": {
+          "native": {
+            "median_ms": 18.806,
+            "p95_ms": 22.176
+          },
+          "compat": {
+            "median_ms": 51.217,
+            "p95_ms": 56.549
+          },
+          "original": {
+            "median_ms": 44.971,
+            "p95_ms": 47.973
+          }
+        },
+        "queue": {
+          "native": {
+            "median_ms": 20.4,
+            "p95_ms": 21.558
+          },
+          "compat": {
+            "median_ms": 58.452,
+            "p95_ms": 60.91
+          },
+          "original": {
+            "median_ms": 78.215,
+            "p95_ms": 80.401
+          }
+        }
+      }
+    },
+    {
+      "runs": 21,
+      "warmup": 3,
+      "machine": "arm64",
+      "system": "26.6",
+      "cli_sha256": {
+        "native": "563a59cb3e16ab6b68a0067c0ef3022bf7747556ce4e52c7118bfe075a4acdc2",
+        "compat": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84",
+        "original": "cd27f83d9e6e35f1b6290e89d38c82cb9809f13a94e79624fac32dbd054f6c84"
+      },
+      "results": {
+        "facts": {
+          "native": {
+            "median_ms": 16.758,
+            "p95_ms": 17.46
+          },
+          "compat": {
+            "median_ms": 93.393,
+            "p95_ms": 97.647
+          },
+          "original": {
+            "median_ms": 42.319,
+            "p95_ms": 44.011
+          }
+        },
+        "inbox": {
+          "native": {
+            "median_ms": 23.102,
+            "p95_ms": 25.111
+          },
+          "compat": {
+            "median_ms": 67.897,
+            "p95_ms": 71.592
+          },
+          "original": {
+            "median_ms": 58.155,
+            "p95_ms": 64.22
+          }
+        },
+        "hook": {
+          "native": {
+            "median_ms": 26.637,
+            "p95_ms": 27.67
+          },
+          "compat": {
+            "median_ms": 67.834,
+            "p95_ms": 71.124
+          },
+          "original": {
+            "median_ms": 60.636,
+            "p95_ms": 63.347
+          }
+        },
+        "backoff": {
+          "native": {
+            "median_ms": 19.451,
+            "p95_ms": 20.938
+          },
+          "compat": {
+            "median_ms": 52.057,
+            "p95_ms": 53.731
+          },
+          "original": {
+            "median_ms": 44.63,
+            "p95_ms": 46.923
+          }
+        },
+        "queue": {
+          "native": {
+            "median_ms": 20.758,
+            "p95_ms": 21.532
+          },
+          "compat": {
+            "median_ms": 58.837,
+            "p95_ms": 63.024
+          },
+          "original": {
+            "median_ms": 80.628,
+            "p95_ms": 83.888
+          }
+        }
+      }
+    }
+  ]
+}
