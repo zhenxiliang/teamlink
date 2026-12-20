@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readd
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { APP_ROOT, TARGET, verifyArtifact } from '../src/runtime/artifact.ts';
 import { connectorPackage, packageReader } from '../src/server/package.ts';
 
@@ -14,9 +15,20 @@ test('下载：并发读取只生成一次，清单绑定源码、目标、程�
   const first = read();
   assert.equal(first, read());
   const data = await first;
+  // Inspect the ustar header before extraction: the local uid/gid after
+  // extracting as a non-root user would not tell us what was distributed.
+  const tar = gunzipSync(data);
+  assert.equal(tar.subarray(0, 12).toString(), 'package.json');
+  assert.equal(parseInt(tar.subarray(108, 116).toString(), 8), 0);
+  assert.equal(parseInt(tar.subarray(116, 124).toString(), 8), 0);
+  assert.ok(['', 'root'].includes(tar.subarray(265, 297).toString().split('\0')[0]));
+  assert.equal(tar.includes(Buffer.from('LIBARCHIVE.xattr.')), false);
   execFileSync('tar', ['-xzf', '-', '-C', dir], { input: data });
   assert.deepEqual(verifyArtifact(dir), verifyArtifact(APP_ROOT));
   const native = join(dir, 'bin/native', TARGET);
+  const executable = readFileSync(join(native, 'teamlink-core'));
+  assert.equal(executable.includes(Buffer.from(join(APP_ROOT, 'rattle/src/'))), false, '不能把本机构建目录编入发行程序');
+  if (TARGET === 'darwin-arm64') assert.equal(executable.includes(Buffer.from('/Users/')), false, '不能泄露 Mac 账户路径');
   for (const path of ['rattle/src/main.rt', 'rattle/teamlink.crates', 'NOTICES.txt', 'teamlink-core', 'manifest.json']) {
     const file = path.startsWith('rattle/') ? join(dir, path) : join(native, path);
     const original = readFileSync(file);

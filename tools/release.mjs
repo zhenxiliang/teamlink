@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { TAR_OPTIONS } from '../src/server/package.ts';
 import { APP_ROOT, TARGETS, verifyArtifact } from '../src/runtime/artifact.ts';
 
 if (!process.argv[2]) throw new Error('node tools/release.mjs <新文件.tar.gz>');
@@ -26,7 +27,7 @@ try {
     verifyArtifact(root, platform, dir);
   }
   execFileSync(process.execPath, ['bin/check-core.js'], { cwd: root, stdio: 'inherit', env: { ...process.env, TEAMLINK_RATTLE_BIN: '' } });
-  const data = execFileSync('tar', ['-czf', '-', '-C', stage, 'TeamLink'], {
+  const data = execFileSync('tar', ['-czf', '-', ...TAR_OPTIONS, '-C', stage, 'TeamLink'], {
     maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: '1' },
   });
   writeFileSync(out, data, { flag: 'wx' });

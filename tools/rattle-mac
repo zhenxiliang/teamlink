@@ -69,6 +69,29 @@ def sbpath(path):
     return json.dumps(str(path), ensure_ascii=False)
 
 
+def relative_driver(tmp):
+    # The upstream planner needs absolute input paths, which would then be
+    # embedded in panic locations. Only the final .rt operand is a source;
+    # outputs and dependency interfaces are absolute. Pass it relative to its
+    # own directory, before code generation. Never edit the signed executable.
+    # The real compiler digest is part of the driver's build-cache key.
+    path = tmp / 'relative-rattle'
+    path.write_text(f'''#!/usr/bin/python3
+# Compiler SHA256: {SHA}
+import os, sys
+args = sys.argv[1:]
+if args and args[0] in ('interface', 'codegen-interface', 'object'):
+    src = args[-1]
+    if src.endswith('.rt') and os.path.isabs(src):
+        os.chdir(os.path.dirname(src))
+        args[-1] = './' + os.path.basename(src)
+exe = os.environ['RATTLE_NATIVE_COMPILER']
+os.execv(exe, [exe, *args])
+''', encoding='utf8')
+    path.chmod(0o700)
+    return path
+
+
 def build(source, target, scratch):
     exe, tools = check(CACHE)
     if source.suffix not in ('.rt', '.crates') or not source.is_file():
@@ -108,7 +131,8 @@ def build(source, target, scratch):
         binary = tmp / 'program'
         env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='en_US.UTF-8',
                    TMPDIR=str(tmp), HOME=str(scratch / 'home'), PYTHONDONTWRITEBYTECODE='1',
-                   RATTLE_BIN=str(exe), RATTLE_LIB='none', RATTLE_STORE=str(scratch / 'store'),
+                   RATTLE_BIN=str(relative_driver(tmp)), RATTLE_NATIVE_COMPILER=str(exe),
+                   RATTLE_LIB='none', RATTLE_STORE=str(scratch / 'store'),
                    CLANG_MODULE_CACHE_PATH=str(scratch / 'clang'))
         # Build cache and SDK metadata are sufficient. Never pass the invoking
         # shell's tokens/SSH agent or write to the user's home configuration.
@@ -129,7 +153,7 @@ def build(source, target, scratch):
             shutil.copyfile(binary, path)
             path.chmod(0o755)
             path.replace(target)
-        print(f'{target}  darwin-arm64  SHA256 {digest(target)}')
+        print(f'Rattle compiler: {SHA}\n{target}  darwin-arm64  SHA256 {digest(target)}')
 
 
 def main():
@@ -147,8 +171,13 @@ def main():
         check(CACHE)
         print(f'{TAG} {REV} {CACHE}')
         return
+    if not args.source and not args.output:
+        # Switch the whole application bundle, not just its executable. The
+        # build driver re-enters this compiler with an explicit staging -o.
+        sp.run(['node', ROOT / 'tools/build.mjs'], cwd=ROOT, check=True)
+        return
     source = (args.source or ROOT / 'rattle/teamlink.crates').resolve()
-    out = args.output or (source.with_suffix('') if args.source else ROOT / 'bin/native/darwin-arm64/teamlink-core')
+    out = args.output or source.with_suffix('')
     if out.is_symlink():
         sys.exit('refusing a symlink output')
     build(source, out.resolve(), CACHE.parent / 'rattle-build' / SHA[:12])
