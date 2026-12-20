@@ -30,6 +30,7 @@ mod ledger;
 mod events;
 mod command;
 mod conversation;
+mod provenance;
 mod delivery;
 mod facts;
 mod hook;

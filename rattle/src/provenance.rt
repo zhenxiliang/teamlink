@@ -1,0 +1,113 @@
+//! A fact is a human assertion, not a live mirror. A source check discloses
+//! only reply IDs, never the fact body, title or local filename. A new reply
+//! is a reason to review, not permission to rewrite a tracked file.
+use crate::{conversation, fail, render, Outcome, Port, V};
+
+const USAGE: &str = "用法：teamlink facts --check [--page 1..10000] [--limit 1..50] [--json]";
+const PIN: &str = "，回答号 ";
+
+fn valid(id: &str) -> bool {
+    id.starts_with("n_") && (3..=64).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub fn pin(source: &str) -> Option<&str> {
+    source.rsplit_once(PIN).map(|(_, id)| id).filter(|s| valid(s))
+}
+
+pub fn query(ids: &str) -> Outcome {
+    let mut values = Vec::new();
+    for id in ids.split(',') {
+        if values.len() >= 50 || !valid(id) || values.iter().any(|v: &V| v.str() == id) {
+            return Err(fail(400, "回答号必须正确且不重复，一次最多 50 个"));
+        }
+        values.push(V::from(id));
+    }
+    Ok(obj!("ids": V::List(values).encode()))
+}
+
+fn report(rows: &[V], start: usize, limit: usize, io: &mut dyn Port) -> Outcome {
+    let page = rows.iter().skip(start).take(limit).collect::<Vec<_>>();
+    let mut ids = Vec::new();
+    for item in &page {
+        if let Some(id) = pin(item.s("source")) {
+            if !ids.contains(&id) { ids.push(id); }
+        }
+    }
+    let reply = if ids.is_empty() { V::Null }
+        else { io.effect("source-status", V::from(ids.join(",")))? };
+    let versions = reply.a("items");
+    if versions.len() != ids.len() || !ids.iter().zip(versions.iter()).all(|(id, v)| {
+        v.s("id") == *id && v.has("latestId") && (v.get("latestId").nil() || valid(v.s("latestId")))
+    }) {
+        return Err(fail(502, "服务器返回的出处核对结果不完整，本次未作判断"));
+    }
+    let (mut newer, mut current, mut unavailable, mut untracked) = (0,0,0,0);
+    let mut items = Vec::new();
+    for item in page {
+        let mut info = obj!("title":item.get("title"),"file":item.get("file"));
+        let state = if let Some(id) = pin(item.s("source")) {
+            let v = versions.iter().find(|v| v.s("id")==id)
+                .ok_or_else(|| fail(502, "服务器缺少一条出处记录"))?;
+            info.set("sourceId", id);
+            info.set("latestId", v.get("latestId"));
+            info.set("basis", v.get("basis"));
+            info.set("via", v.get("via"));
+            if v.get("latestId").nil() { unavailable+=1; "unavailable" }
+            else if v.s("latestId") == id { current+=1; "current" }
+            else { newer+=1; "newer" }
+        } else { untracked+=1; "untracked" };
+        info.set("state",state);
+        items.push(info);
+    }
+    Ok(obj!("total":rows.len(),"page":start / limit + 1,"limit":limit,"more":start+items.len()<rows.len(),
+        "current":current,"newer":newer,"unavailable":unavailable,"untracked":untracked,"items":items))
+}
+
+fn show(data: &V) -> String {
+    let mut lines = vec![format!("团队事实共 {} 条 · 第 {} 页　｜　本页 {} 条有后续回答，{} 条未见更新，{} 条无法核对，{} 条未标回答号",
+        data.n("total"),data.n("page"),data.n("newer"),data.n("current"),data.n("unavailable"),data.n("untracked"))];
+    for item in data.a("items") {
+        let title = render::excerpt(item.s("title"),80);
+        let state = match item.s("state") {
+            "newer" => format!("有后续回答 · {} · {} → {}　查看：teamlink thread {}",
+                conversation::evidence(item),item.s("sourceId"),item.s("latestId"),item.s("latestId")),
+            "current" => "未见更新".to_string(),
+            "unavailable" => "无法核对（无权查看或消息已过期）".to_string(),
+            _ => "未标回答号（手写、普通消息或旧版记录）".to_string(),
+        };
+        lines.push(format!("  {title}：{state}"));
+    }
+    lines.push("只核对同一位回答者是否有后续版本，不判断事实对错，也不会修改文件。".to_string());
+    if data.b("more") {
+        lines.push(format!("下一页：teamlink facts --check --limit {} --page {}",data.n("limit"),data.n("page")+1));
+    }
+    lines.join("\n")
+}
+
+pub fn check(io: &mut dyn Port, args: &[V]) -> Outcome {
+    let mut opts = obj!();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let key = arg.str().strip_prefix("--").ok_or_else(|| fail(400,USAGE))?;
+        let (key,value) = match key.split_once('=') {
+            Some((name, v)) => (name, Some(v)), None => (key, None),
+        };
+        if opts.has(key) { return Err(fail(400,USAGE)); }
+        match key {
+            "check" | "json" if value.is_none() => opts.set(key,true),
+            "limit" | "page" => {
+                let val = value.or_else(|| iter.next().map(V::str)).ok_or_else(|| fail(400,USAGE))?;
+                opts.set(key,val);
+            }
+            _ => return Err(fail(400,USAGE)),
+        }
+    }
+    let limit = conversation::number(opts.get("limit"),20,50).map_err(|_| fail(400,USAGE))? as usize;
+    let page = conversation::number(opts.get("page"),1,10000).map_err(|_| fail(400,USAGE))? as usize;
+    let data = io.effect("fact-sources",V::Null)?;
+    if !data.is_list() { return Err(fail(500,"本机出处目录不完整")); }
+    let result = report(data.list(),(page-1)*limit,limit,io)?;
+    let text = if opts.b("json") { result.encode() } else { show(&result) };
+    io.effect("print",V::from(text))
+}

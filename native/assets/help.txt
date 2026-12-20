@@ -10,6 +10,7 @@ TeamLink · 让团队里的 AI 问到人、等到答复、留下依据
   teamlink sync                      网络恢复后，按原顺序补发
 
 先查再问
+  teamlink facts --check [--json]    已经记进仓库的回答有没有后续版本？只查，不修改文件
   teamlink facts [关键词…]           在 docs/team-facts/ 里找已有结论
   teamlink ask 小林 "退款期限是几天？" --track
   teamlink reply <通知号> "七天" --basis 查证过 --track

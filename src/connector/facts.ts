@@ -105,7 +105,7 @@ export interface FactInput {
 }
 
 export interface Recorded {
-  action: 'created' | 'updated' | 'unchanged';
+  action: 'created' | 'updated' | 'reconfirmed' | 'unchanged';
   fact: Fact;
 }
 
@@ -127,7 +127,7 @@ export function recordFact(root: string, input: FactInput): Recorded {
       const history = core<string[] | null>('facts', { action: 'revise', old, fact });
       if (!history) return { action: 'unchanged', fact: old };
       fact.history = history;
-      action = 'updated';
+      action = old.body === fact.body ? 'reconfirmed' : 'updated';
     }
     try { writeFileSync(join(dir, README), README_TEXT, { flag: 'wx' }); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }

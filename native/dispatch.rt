@@ -74,6 +74,8 @@ pub fn inspect(kind:&str,member:&str,query:&V)->Outcome {
     let params=conversation::query(&data)?;
     let rows=if kind=="thread"{
         all(assets::THREAD,bind![repo,member,params.s("id")])?
+    }else if kind=="sources"{
+        all(assets::SOURCES,bind![repo,member,params.s("ids")])?
     }else if kind=="replies"{
         all(assets::REPLIES,bind![repo,member,params.n("checkOnly"),params.n("limit"),params.n("offset")])?
     }else{

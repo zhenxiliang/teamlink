@@ -6,7 +6,7 @@ import type { NoticeItem } from '../shared/protocol.ts';
 import { parse, USAGE_OF } from './arguments.ts';
 import { call, ClientError, NetworkError } from './client.ts';
 import { identityFor, readRepoConfig, REPO_CONFIG, repoRoot, worktree, type Worktree, type Identity, type RepoConfig } from './config.ts';
-import { factLine, FACTS_DIR, recordFact, relatedFacts, searchFacts } from './facts.ts';
+import { factLine, FACTS_DIR, loadFacts, recordFact, relatedFacts, searchFacts } from './facts.ts';
 import { confirmAnswers, pollPort, sendPort } from './notify.ts';
 import { flushOutbox, outboxCounts } from './outbox.ts';
 import { clearBackoff } from './state.ts';
@@ -93,6 +93,11 @@ export async function runMessage(
   await flow('command', { ...fields, args: rest, action: cmd, via, dir: FACTS_DIR, received: RECEIVED_FILE, usage: USAGE_OF[cmd] },
     async (effect, value) => {
       if (effect === 'print' && typeof value === 'string') return out(value);
+      if (effect === 'fact-sources' && cmd === 'facts') {
+        const root = repoRoot(cwd);
+        if (!root) throw new Error('当前目录不在 git 仓库里');
+        return loadFacts(root).map(({title,source,file})=>({title,source,file})).sort((a,b)=>Buffer.compare(Buffer.from(a.file),Buffer.from(b.file)));
+      }
       if (effect === 'facts' && cmd === 'facts') {
         const root = repoRoot(cwd);
         if (!root) throw new Error('当前目录不在 git 仓库里');
@@ -100,6 +105,15 @@ export async function runMessage(
         return { exact, lines: facts.map(factLine) };
       }
       const { root, cfg, identity } = current ??= context(cwd);
+      if (effect === 'source-status' && cmd === 'facts' && typeof value === 'string') {
+        try {
+          return await call(cfg.server, identity, 'sources', { repoId: cfg.repoId, ids: value }, 8000);
+        } catch (e) {
+          if (e instanceof NetworkError) throw new Error('离线，无法核对最新出处。普通 teamlink facts 仍可读取本机记录。');
+          if (e instanceof ClientError && e.status === 404) throw new Error('无法核对出处，请确认仓库和服务器版本。');
+          throw e;
+        }
+      }
       if (effect === 'inspect' && (cmd === 'pending' || cmd === 'replies' || cmd === 'thread') && value.kind === cmd) {
         const repoId = cfg.repoId;
         try {

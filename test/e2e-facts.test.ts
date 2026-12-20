@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { as, devs, engine, fails, fresh, latestNotice, noticeCount, offline, postTool, repoId, run, SERVER_BIN, signed, tmp } from './helpers.ts';
+import { as, devs, engine, fails, fresh, latestNotice, noticeCount, offline, postTool, repoId, run, SERVER_BIN, signed, tmp, worktreeOf, fetchesDuring, delivered } from './helpers.ts';
 
 const factFile = (dir: string, title: string) => join(dir, 'docs/team-facts', `${title}.md`);
 const archive = (dir: string) => join(dir, '.team/notices.json');
@@ -67,7 +67,7 @@ test('团队事实：回答到了，提问方 fact --from 提问号（或回答�
   const out = await offline(() => as(alice, 'fact', '交易所下单限额', '--from', qid));
   assert.equal(out, '已记进团队事实：docs/team-facts/交易所下单限额.md（依据：本人确认，来源：bob）\n跟着你的改动一起提交；合并以后，队友的 AI 问之前会先查到它。\n');
   const text = readFileSync(factFile(alice.dir, '交易所下单限额'), 'utf8');
-  assert.match(text, /^# 交易所下单限额\n\n每分钟最多 20 笔，超了返回 429\n\n- 依据：本人确认\n- 来源：bob，\d{4}-\d\d-\d\d，回答提问「交易所后台的下单限额是多少？」（n_[0-9a-f]+）\n- 记录：alice，\d{4}-\d\d-\d\d\n$/);
+  assert.match(text, /^# 交易所下单限额\n\n每分钟最多 20 笔，超了返回 429\n\n- 依据：本人确认\n- 来源：bob，\d{4}-\d\d-\d\d，回答提问「交易所后台的下单限额是多少？」（n_[0-9a-f]+），回答号 n_[0-9a-f]+\n- 记录：alice，\d{4}-\d\d-\d\d\n$/);
   assert.match(await as(alice, 'fact', '交易所下单限额', '--from', aid), /已经有这一条，内容一样，没有改动/);
 
   // 查：全部、按关键词、找不到
@@ -167,4 +167,57 @@ test('用提问号记事实时先查服务器的最新更正；指定回答号�
   await as(bob,'reply',q,'还要核实','--basis','推测');
   assert.match(await fails(alice,'fact','当前审核周期','--from',q),/推测不进/);
   assert.match(readFileSync(factFile(alice.dir,'当前审核周期'),'utf8'),/\n\n九天\n/);
+});
+
+test('事实复查：一次只读请求看整页的出处，区分更正、旧格式和无权限，不自动改仓库也不确认送达', async () => {
+  fresh();
+  const a=worktreeOf(devs.alice,'sources-a');
+  const b=devs.bob;
+  await as(a,'ask','bob','发货周期多长？');
+  const q=latestNotice().id;
+  await as(b,'reply',q,'周一','--basis','查证过');
+  const pinned=latestNotice().id;
+  await as(a,'fact','发货周期','--from',q);
+  await as(a,'fact','发货口径','--from',pinned);
+  await as(a,'fact','营业时间','朝九晚五','--basis','查证过');
+  const path=factFile(a.dir,'发货周期');
+  const original=readFileSync(path,'utf8');
+  assert.ok(original.includes(`（${q}），回答号 ${pinned}\n`));
+  const review=async (...flags:string[])=>JSON.parse(await as(a,'facts','--check','--json',...flags));
+  const {result:first,urls}=await fetchesDuring(()=>review());
+  assert.equal(urls.length,1);
+  const params=new URL(urls[0]).searchParams;
+  assert.deepEqual(params.getAll('ids'),[pinned]); // two local titles, one network ID
+  assert.doesNotMatch(decodeURIComponent(urls[0]),/周一|发货|营业/);
+  assert.deepEqual([first.total,first.current,first.newer,first.untracked,first.unavailable],[3,2,0,1,0]);
+  assert.equal((await review('--limit=1')).more,true);
+  assert.equal((await review('--limit','2','--page','2')).items.length,1);
+  assert.match(await fails(a,'facts','--check','--limit=0'),/用法/);
+  await as(b,'reply',q,'周三','--basis','推测');
+  const updated=latestNotice().id;
+  const v=await review();
+  assert.equal(v.newer,2);
+  assert.equal(v.items.find((i:{title:string})=>i.title==='发货周期').latestId,updated);
+  assert.match(await as(a,'facts','--check'),/有后续回答.*推测/);
+  assert.match(await as(a,'inbox'),/周三/);
+  assert.ok(!delivered(updated,'alice'));
+  assert.equal(readFileSync(path,'utf8'),original);
+  const other=await signed(devs.carol,'GET',`/api/v2/sources?repoId=${repoId}&ids=${pinned}`);
+  const absent=await signed(devs.carol,'GET',`/api/v2/sources?repoId=${repoId}&ids=n_0000000000`);
+  assert.deepEqual(other.body.items[0],{id:pinned,latestId:null,basis:null,via:null});
+  assert.deepEqual({...other.body.items[0],id:''},{...absent.body.items[0],id:''});
+  assert.doesNotMatch(JSON.stringify(other.body),/周一|周三|发货/);
+  assert.equal((await signed(a,'GET',`/api/v2/sources?repoId=${repoId}&ids=secret`)).status,400);
+  for (const ids of [pinned+','+pinned,Array.from({length:51},(_,i)=>'n_'+i).join(',')]) {
+    assert.equal((await signed(a,'GET',`/api/v2/sources?repoId=${repoId}&ids=${ids}`)).status,400);
+  }
+  assert.match(await offline(()=>fails(a,'facts','--check')),/离线|无法连接/);
+  assert.match(await offline(()=>as(a,'facts','发货周期')),/周一/);
+  await as(b,'reply',q,'周一','--basis','本人确认');
+  const again=latestNotice().id;
+  assert.match(await as(a,'fact','发货周期','--from',q),/更新出处/);
+  const next=readFileSync(path,'utf8');
+  assert.ok(next.includes('回答号 '+again)&&!next.includes('- 以前：'));
+  assert.equal((await review()).newer,1);
+  assert.match(await as(a,'fact','发货周期','--from',again),/没有改动/);
 });

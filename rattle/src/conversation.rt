@@ -4,7 +4,7 @@ use crate::{Port, fail, render, Fault, Outcome, V};
 
 const USAGE: &str = "用法：teamlink pending [--to-me|--waiting] [--limit 1..50] [--page 1..10000] [--json]；teamlink replies [--needs-check] [--limit 1..50] [--page 1..10000] [--json]；teamlink thread <通知号> [--json]";
 
-fn number(value: &V, default: i64, max: i64) -> Result<i64, Fault> {
+pub fn number(value: &V, default: i64, max: i64) -> Result<i64, Fault> {
     if value.nil() { return Ok(default); }
     let text = value.str();
     if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) {
@@ -17,6 +17,7 @@ fn number(value: &V, default: i64, max: i64) -> Result<i64, Fault> {
 }
 
 pub fn query(x: &V) -> Outcome {
+    if x.s("kind") == "sources" { return crate::provenance::query(x.s("ids")); }
     if x.s("kind") == "thread" {
         let id = x.s("id");
         if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
@@ -130,7 +131,7 @@ fn show_pending(data: &V, q: &V) -> String {
     lines.join("\n")
 }
 
-fn evidence(row: &V) -> &'static str {
+pub fn evidence(row: &V) -> &'static str {
     if row.s("basis") == "guess" { return "推测"; }
     if row.s("via") == "person" { return "本人写的"; }
     let label = render::label(row.s("basis"));
@@ -230,6 +231,7 @@ pub fn run(x: &V) -> Outcome {
     match x.s("action") {
         "query" => query(x),
         "pending" => pending(x.a("rows"),x.get("params")),
+        "sources" => Ok(obj!("items":x.get("rows"))),
         "thread" => thread(x.a("rows")),
         "replies" => replies(x.a("rows"),x.get("params")),
         _ => Err(fail(400,"unknown conversation view")),

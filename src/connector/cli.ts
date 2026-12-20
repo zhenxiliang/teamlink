@@ -24,6 +24,7 @@ AI 常用
         查未答提问，包括已确认送达但还没有回答的。--to-me 只看等我回答的，--waiting 只看我在等的
   teamlink replies [--needs-check] [--limit N] [--page N] [--json]  我的提问收到的最新回答，哪些还需核实
   teamlink thread <通知号> [--json]       只读查看送达状态、原问题和更正。ask、reply、notify 加 --track 可拿到追踪命令
+  teamlink facts --check [--json]    已经记进仓库的回答有没有后续版本？只查，不修改文件
   teamlink facts [关键词…]                 查团队事实（${FACTS_DIR}/）：问队友之前先查，有了就不用问
   teamlink fact "<主题>" ["<事实>"] [--from <通知号>] [--basis 本人确认|查证过]
         把长期有效的事实（限额、口径、错误码、环境约定）记进团队事实，跟着改动一起提交。--from：从哪条回答或消息记，

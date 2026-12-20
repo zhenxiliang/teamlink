@@ -157,6 +157,8 @@ def acceptance(f):
         assert not a.obj('pending')['waiting']
         assert '已记进' in a.cli('fact','退款期限','--from',q)
         assert '七天' in a.cli('facts','退款')
+        assert a.obj('facts','--check')['current']==1
+        assert a.obj('facts','--check')['items'][0]['sourceId']==answer
         assert '没有发出' in a.cli('ask',b.name,'退款期限是多少天？')
         assert '已更正' in a.cli('fact','退款期限','七个工作日','--basis','查证过')
         assert '以前：七天' in (a.path/'docs/team-facts/退款期限.md').read_text()

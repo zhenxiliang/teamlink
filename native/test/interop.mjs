@@ -203,6 +203,16 @@ try {
   assert.match(await a.cli(['fact','最新额度','--from',q],{code:1}),/推测不进/);
   assert.match(stored('最新额度'),/\n\n500\n\n/);
   console.log('PASS source freshness over archived answers, exact-version pin, no ACK on review, reject stale fallback');
+  const checked=JSON.parse(await a.cli(['facts','--check','--json']));
+  assert.deepEqual([checked.current,checked.newer,checked.untracked,checked.unavailable],[0,2,1,0]);
+  assert.ok(checked.items.filter(i=>i.state==='newer').every(i=>i.latestId===unfinished&&i.basis==='guess'));
+  assert.match(await a.cli(['facts','--check']),/有后续回答 · 推测/);
+  assert.match(stored('最新额度'),/\n\n500\n\n/);
+  const again=idOf(await b.cli(['reply',q,'500','--basis','confirmed','--track']));
+  assert.match(await a.cli(['fact','最新额度','--from',q]),/更新出处/);
+  assert.ok(stored('最新额度').includes('回答号 '+again)&&!stored('最新额度').includes('- 以前：'));
+  assert.equal(JSON.parse(await a.cli(['facts','--check','--json'])).current,1);
+  console.log('PASS read-only provenance audit, subsequent guess, provenance-only reconfirmation');
   const hooksFile=join(a.root,'.codex/hooks.json'), agents=join(a.root,'AGENTS.md');
   mkdirSync(join(a.root,'.codex'));
   const third={matcher:'custom',hooks:[{command:'echo external',type:'command'}]};

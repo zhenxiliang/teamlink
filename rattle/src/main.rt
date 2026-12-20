@@ -12,6 +12,7 @@ mod outgoing;
 mod facts;
 mod command;
 mod conversation;
+mod provenance;
 mod knowledge;
 mod delivery;
 mod render;

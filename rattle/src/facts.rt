@@ -88,7 +88,7 @@ fn prepare(input: &V) -> Outcome {
         let q = from.get("replyTo");
         let detail = if from.s("type") == "answer" && !q.nil() {
             let quote = if q.s("question").is_empty() { String::new() } else { format!("「{}」", excerpt(q.s("question"), 30)) };
-            format!("回答提问{quote}（{}）", flat(q.s("id")))
+            format!("回答提问{quote}（{}），回答号 {id}", flat(q.s("id")))
         } else { format!("消息（{id}）") };
         format!("{sender}，{day}，{detail}")
     } else {
@@ -105,7 +105,16 @@ fn revise(input: &V) -> Outcome {
     if old.s("title") != new.s("title") {
         return Err(fail(409, format!("文件名冲突：已有主题「{}」，请换一个不同的主题名", flat(old.s("title")))));
     }
-    if old.s("body") == new.s("body") { return Ok(V::Null); }
+    if old.s("body") == new.s("body") {
+        // Explicitly re-recording a new reply can reconfirm unchanged text.
+        // Update the provenance only; do not invent a content revision.
+        if let Some(id) = crate::provenance::pin(new.s("source")) {
+            if Some(id) != crate::provenance::pin(old.s("source")) {
+                return Ok(V::List(old.a("history").to_vec()));
+            }
+        }
+        return Ok(V::Null);
+    }
     let line = old.s("source").split('，').take(2).collect::<Vec<_>>().join("，");
     let info = [old.s("basis"), line.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("，");
     let mut history = vec![V::from(format!("{}（{info}）", excerpt(old.s("body"), 60)))];

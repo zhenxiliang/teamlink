@@ -55,6 +55,10 @@
     "GET",
     "/api/v2/replies"
   ],
+  "sources": [
+    "GET",
+    "/api/v2/sources"
+  ],
   "thread": [
     "GET",
     "/api/v2/thread"

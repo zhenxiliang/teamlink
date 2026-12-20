@@ -145,6 +145,7 @@ fn fact(io: &mut dyn Port, x: &V) -> Outcome {
     let location = format!("{}（依据：{}，来源：{}）", r.s("file"), r.s("basis"), r.s("source").split('，').next().unwrap_or(""));
     match r.s("action") {
         "unchanged" => return print(io, &format!("团队事实里已经有这一条，内容一样，没有改动：{location}")),
+        "reconfirmed" => { print(io, &format!("内容未变，已更新出处：{location}"))?; }
         "created" => { print(io, &format!("已记进团队事实：{location}"))?; }
         "updated" => { print(io, &format!("已更正团队事实：{location}，原来的内容挪到了“以前”"))?; }
         _ => return Err(fail(500, "团队事实写入失败")),
@@ -153,6 +154,9 @@ fn fact(io: &mut dyn Port, x: &V) -> Outcome {
 }
 
 fn facts(io: &mut dyn Port, x: &V) -> Outcome {
+    if x.a("args").iter().any(|arg| arg.str() == "--check") {
+        return crate::provenance::check(io, x.a("args"));
+    }
     let result = io.effect("facts", x.get("args").clone())?;
     let lines = result.a("lines");
     let query = x.a("args").iter().map(V::str).collect::<Vec<_>>().join(" ");

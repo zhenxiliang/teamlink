@@ -67,7 +67,7 @@ pub fn record(ctx:&Context,mut x:V)->Outcome{
                 return Ok(obj!("file":&file,"action":"unchanged","basis":old.get("basis"),"source":old.get("source")));
             }
             fact.set("history",history);
-            action="updated";
+            action=if old.s("body")==fact.s("body"){"reconfirmed"}else{"updated"};
         }
         let intro=ctx.tree.file(&format!("{DIR}/README.md"));
         if local::read(&intro)?.nil(){
@@ -107,7 +107,7 @@ impl Vocabulary {
     }
 }
 
-pub fn search(tree:&Tree,terms:&V,ask:bool)->Outcome {
+fn load(tree:&Tree)->Result<Vec<V>,crate::Fault> {
     let mut all=Vec::new();
     for filename in local::list(&tree.file(DIR))?.list(){
         let name=filename.str();
@@ -117,6 +117,17 @@ pub fn search(tree:&Tree,terms:&V,ask:bool)->Outcome {
         if !raw.nil(){all.push(parse(&file,raw.str()));}
     }
     all.sort_by(|a,b|a.s("title").cmp(b.s("title")));
+    Ok(all)
+}
+
+pub fn sources(tree:&Tree)->Outcome {
+    let mut all = load(tree)?;
+    all.sort_by(|a,b| a.s("file").cmp(b.s("file")));
+    Ok(V::List(all.iter().map(|f| obj!("file":f.get("file"),"title":f.get("title"),"source":f.get("source"))).collect()))
+}
+
+pub fn search(tree:&Tree,terms:&V,ask:bool)->Outcome {
+    let all=load(tree)?;
     let query=terms.list().iter().map(|s|s.str().trim().to_lowercase()).filter(|s|!s.is_empty()).collect::<Vec<_>>();
     let mut hits=Vec::new();
     if !ask {

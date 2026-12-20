@@ -127,6 +127,15 @@ impl Port for Reader {
     fn effect(&mut self,name:&str,x:V)->Outcome{
         match name{
             "facts"=>notebook::search(&self.tree,&x,false),
+            "fact-sources"=>notebook::sources(&self.tree),
+            "source-status"=>{
+                let ctx=Context::open(self.tree.clone())?;
+                match ctx.request("sources",obj!("repoId":&ctx.repo,"ids":x),8000) {
+                    Err(e) if e.status==0=>Err(fail(503,"离线，无法核对最新出处。普通 teamlink facts 仍可读取本机记录。")),
+                    Err(e) if e.status==404=>Err(fail(404,"无法核对出处，请确认仓库和服务器版本。")),
+                    other=>other,
+                }
+            }
             "print"=>line(x.str()),
             _=>Err(fail(500,"只允许读取本地团队事实")),
         }
