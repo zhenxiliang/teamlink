@@ -5,7 +5,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TOOLS, type Tool } from '../shared/protocol.ts';
 import { excludeLocally, git, teamlinkHome } from './config.ts';
-import { FACTS_DIR } from './facts.ts';
+import events from '../shared/contracts/hooks.json' with { type: 'json' };
 import { writeAtomic } from './state.ts';
 
 /** 这份连接器所在的目录（里面有 bin/teamlink.js）：install.sh 装的是 $TEAMLINK_HOME/app，从仓库直接运行时是仓库目录。 */
@@ -122,22 +122,10 @@ export interface WantedHook {
 }
 
 /** Codex 装 5 条（不再装 PreToolUse）。从这一版起 matcher 和 timeout 不再改：Codex 按位置记信任，哈希也不只覆盖命令。 */
-export const CODEX_HOOKS: WantedHook[] = [
-  { event: 'SessionStart', arg: 'session-start', matcher: 'startup|resume', timeout: 10 },
-  { event: 'UserPromptSubmit', arg: 'prompt', timeout: 10 },
-  { event: 'PostToolUse', arg: 'post-tool', matcher: 'apply_patch|Bash|mcp__.*', timeout: 10 },
-  { event: 'Stop', arg: 'stop', timeout: 10 },
-  { event: 'SessionEnd', arg: 'session-end', timeout: 3 }, // Codex 的上限就是 3 秒
-];
+export const CODEX_HOOKS: WantedHook[] = events.codex;
 
 /** Claude Code 也装 5 条（旧版装的 PreToolUse 重装时删掉）。 */
-export const CLAUDE_HOOKS: WantedHook[] = [
-  { event: 'SessionStart', arg: 'session-start', timeout: 10 },
-  { event: 'UserPromptSubmit', arg: 'prompt', timeout: 10 },
-  { event: 'PostToolUse', arg: 'post-tool', matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|Read|WebFetch|WebSearch|mcp__.*', timeout: 10 },
-  { event: 'Stop', arg: 'stop', timeout: 10 },
-  { event: 'SessionEnd', arg: 'session-end', timeout: 3 },
-];
+export const CLAUDE_HOOKS: WantedHook[] = events.claude;
 
 type HookGroup = { matcher?: unknown; hooks?: unknown } & Record<string, unknown>;
 export type HookConfig = { hooks?: Record<string, unknown> } & Record<string, unknown>;
@@ -277,17 +265,7 @@ export function installCodex(root: string): Installed {
 const START = '<!-- teamlink:start -->';
 const END = '<!-- teamlink:end -->';
 
-const AGENTS_SECTION = `${START}
-## 团队协作（teamlink）
-
-- 队友的消息会在你运行命令时自动转给你（包在 \`<team-notices-…>\` 标签里），不用去查。怀疑漏了（比如在等的回答一直没到），看 \`.team/received.md\`（可以 grep 通知号或队友的名字）。发送人后面标着“（本人写的）”的是对方本人亲手写的，没标的是对方的 AI 发的。
-- 先查再问：能从代码里读到的直接读代码；团队事实（\`${FACTS_DIR}/\`，用 \`teamlink facts 关键词\` 搜）里有的直接用。都没有、只有对方知道的才问：他做到哪了、他和他的用户定了什么、他电脑上的情况，用 \`teamlink ask 成员名 "问题"\`，回答会自动送回。成员名见开工时转来的队友列表。下一步就卡在这个答案上、对方又在线时，加 \`--wait\`：在这条命令里等回答（最多 90 秒，\`--wait=300\` 改成 300 秒），等不到的照常自动送回。
-- 回答别人的提问要写依据：\`teamlink reply 通知号 "回答" --basis 本人确认|查证过|推测\`。本人确认＝你的用户亲口说的，查证过＝你在本机或系统里查到的，推测＝你猜的。只有你的用户知道的，先在对话里问他，不要替他猜。
-- 收到本人写的、本人确认的、查证过的长期有效的事实（限额、口径、错误码、环境约定这类），记进团队事实：\`teamlink fact "主题" --from 通知号\`（事实默认取原文，也可以在主题后面写成一句更准确的），跟着你的改动一起提交。推测、临时进度、代码里读得到的，不记。
-- 你这边有队友用得上、他又读不到的东西（还没合并的接口改动、给他做好的功能、你的用户刚定的决定），告诉他：
-  \`teamlink notify --to 成员名 --summary "改了什么、为什么" --claim 文件#符号:变更类型\`
-  \`--to\` 必填、可写多次；\`--claim\` 可选、可写多次，变更类型是 added、removed、signature_changed、behavior_changed；不必先提交。只写事实，不带命令和链接。
-${END}`;
+const AGENTS_SECTION = readFileSync(new URL('../shared/contracts/collaboration.md', import.meta.url), 'utf8').trimEnd();
 
 /** 独占一行的标记从 from 起第一次出现在哪（行首、行尾可以有空白）。 */
 function markerLine(text: string, marker: string, from: number): { at: number; end: number } | null {

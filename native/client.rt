@@ -1,0 +1,200 @@
+//! Native connector. One request context; the shared Rattle state machines
+//! still decide when to send, wait, acknowledge, display or queue a message.
+use crate::{archive,args,check,command,fail,local::{self,Context,Tree},notebook,platform::{line,mono,now},
+    queue,render,Outcome,Port,V};
+
+struct Client {
+    ctx:Context,
+    packet:V,
+    deadline:i64,
+    answer_ids:V,
+}
+
+fn state(ctx:&Context,claims:&V)->Outcome{
+    let file=local::json(&ctx.tree.data("members.json")).unwrap_or(V::Null);
+    let roster=if file.s("server")==ctx.server&&file.get("members").is_list(){
+        V::List(file.a("members").iter().map(|n|obj!("name":n)).collect())
+    }else{V::Null};
+    Ok(obj!("own":ctx.id.get("name"),"members":roster,"checks":check::claims(claims)?,
+        "pending":queue::counts(ctx)?.n("pending")>0,"keepOrder":true,"backoff":queue::backoff(ctx)))
+}
+
+pub fn sessions(tree:&Tree)->Vec<V>{
+    let s=local::json(&tree.data("last-session.json")).unwrap_or(V::Null);
+    let list=if s.get("sessions").is_list(){s.a("sessions")}else{std::slice::from_ref(&s)};
+    list.iter().filter(|x|matches!(x.s("tool"),"codex"|"claude")&&!x.s("sessionId").is_empty()&&
+        now().saturating_sub(local::millis(x.s("at")))<600000).cloned().collect()
+}
+
+impl Client {
+    fn send(&mut self,op:&str,mut x:V)->Outcome{
+        let ctx=&self.ctx;
+        if self.packet.nil(){
+            let recent=sessions(&ctx.tree);
+            if recent.len()==1{
+                x.set("tool",recent[0].get("tool"));
+                x.set("sessionId",recent[0].get("sessionId"));
+            }
+            x.set("repoId",&ctx.repo);
+            x.set("via",local::origin());
+            x.set("clientId",local::uuid()?);
+            self.packet=x;
+        }else if op!="enqueue"{return Err(fail(500,"同一操作不重复发出请求"));}
+        if op=="enqueue"{return queue::enqueue(ctx,&self.packet);}
+        match ctx.request("send",self.packet.clone(),8000){
+            Ok(reply)=>{
+                let _=archive::mark(ctx,&self.packet,"sent","");
+                Ok(obj!("response":queue::timed(reply)))
+            }
+            Err(e) if matches!(e.status,0|-1)=>Ok(obj!("uncertain":true,"reason":if e.status==0{""}else{&e.message})),
+            Err(e)=>{
+                if matches!(e.status,400|403|404|413|422){let _=archive::mark(ctx,&self.packet,"rejected",&e.message);}
+                Err(e)
+            }
+        }
+    }
+
+    fn poll(&mut self,x:&V)->Outcome{
+        if self.deadline==0{self.deadline=mono()+x.n("ms");}
+        let remaining=self.deadline-mono();
+        if remaining>0&&x.n("pause")>0 {local::sleep(remaining.min(x.n("pause")))?;}
+        let timeout=(self.deadline-mono()).min(8000);
+        if timeout<1{return Ok(obj!("expired":true));}
+        let body=obj!("repoId":&self.ctx.repo,"question":x.s("id"));
+        match self.ctx.request("takeAnswers",body,timeout){
+            Err(e) if e.status==404=>Ok(obj!("legacy":true)),
+            Err(e) if e.status==0=>Ok(obj!("expired":mono()>=self.deadline,"unreachable":true)),
+            Err(e)=>Err(e),
+            Ok(batch)=>{
+                if !batch.a("ids").is_empty(){
+                    self.answer_ids=batch.get("ids").clone();
+                    let _=archive::remember(&self.ctx,&batch);
+                }
+                Ok(obj!("data":batch))
+            }
+        }
+    }
+    fn confirm(&self,ids:&V)->Outcome{
+        if ids.encode()!=self.answer_ids.encode(){return Err(fail(500,"回答号与本次输出不一致"));}
+        let until=mono()+1500;
+        for chunk in ids.list().chunks(200){
+            if mono()>=until{break;}
+            // Server will resend when confirmation is unavailable.
+            if self.ctx.request("acks",obj!("acks":chunk.to_vec()),until-mono()).is_err(){break;}
+        }
+        Ok(V::Null)
+    }
+    fn inspect(&self,query:&V)->Outcome{
+        let kind=query.s("kind");
+        let mut params=obj!("repoId":&self.ctx.repo);
+        for (key,v) in query.pairs(){if key!="kind"{params.set(key,v);}}
+        match self.ctx.request(kind,params,8000){
+            Err(e) if e.status==0=>Err(fail(503,"无法连接服务器，不能确认最新进度。离线不代表没有待答问题。")),
+            Err(e) if e.status==404&&e.message.contains("没有这个接口")=>Err(fail(404,"服务器还不支持对话追踪，升级前原有收发仍可用。")),
+            other=>other,
+        }
+    }
+    fn inbox(&self,all:bool)->Outcome{
+        let mut query=obj!("repoId":&self.ctx.repo);
+        if all{query.set("all","1");}
+        match self.ctx.request("inbox",query,8000){
+            Ok(data) if data.get("text").is_text()=>{line(data.s("text"))?;Ok(obj!("printed":true))}
+            Ok(_)=>Err(fail(502,"收件箱响应不完整")),
+            Err(e) if e.status==0=>archive::latest(&self.ctx),
+            Err(e)=>Err(e),
+        }
+    }
+}
+
+impl Port for Client {
+    fn effect(&mut self,name:&str,x:V)->Outcome{
+        match name{
+            "snapshot"=>state(&self.ctx,&x),
+            "publish"|"enqueue"=>self.send(name,x),
+            "inbox"=>self.inbox(x.yes()),
+            "inspect"=>self.inspect(&x),
+            "poll"=>self.poll(&x),
+            "confirm"=>self.confirm(&x),
+            "record"=>notebook::record(&self.ctx,x),
+            "known"=>notebook::search(&self.ctx.tree,&x,true),
+            "print"=>line(x.str()),
+            _=>Err(fail(500,format!("连接器没有提供 {name}"))),
+        }
+    }
+}
+struct Reader {tree:Tree}
+impl Port for Reader {
+    fn effect(&mut self,name:&str,x:V)->Outcome{
+        match name{
+            "facts"=>notebook::search(&self.tree,&x,false),
+            "print"=>line(x.str()),
+            _=>Err(fail(500,"只允许读取本地团队事实")),
+        }
+    }
+}
+
+fn status(ctx:&Context,json:bool)->Outcome {
+    let counts=queue::counts(ctx)?;
+    let mut summary=obj!("server":&ctx.server,"repoId":&ctx.repo,"name":ctx.id.get("name"),"outbox":&counts,
+        "online":false,"toMe":V::Null,"waiting":V::Null,"runtime":"rattle-macos-arm64");
+    let mut hooks=Vec::new();
+    for tool in ["codex","claude"]{
+        let last=local::json(&ctx.tree.data(&format!("last-hook-{tool}.json"))).unwrap_or(V::Null);
+        let enabled=crate::install::installed(&ctx.tree,tool);
+        if enabled||!last.s("at").is_empty(){
+            let label=if enabled{"已安装"}else{"未安装"};
+            let seen=if last.s("at").is_empty(){"尚无记录"}else{last.s("at")};
+            hooks.push(V::from(format!("{tool} {label} · 上次运行：{seen}")));
+        }
+    }
+    summary.set("hooks",hooks.clone());
+    match ctx.request("whoami",V::Null,3000){
+        Err(e)=>summary.set("error",e.message),
+        Ok(who)=>{
+            summary.set("online",true);
+            summary.set("name",who.get("member").get("name"));
+            let q=obj!("repoId":&ctx.repo,"direction":"all","limit":"1","page":"1");
+            if let Ok(p)=ctx.request("pending",q,3000){
+                summary.set("toMe",p.get("toMe"));
+                summary.set("waiting",p.get("waiting"));
+            }
+        }
+    }
+    if json{return line(&summary.encode());}
+    let state=if summary.b("online"){"已连接"}else{"未连接"};
+    line(&format!("{} · {} · {state}\n{} · 协议 2 · Mac 原生版",render::flat(summary.s("name")),render::flat(&ctx.repo),ctx.server))?;
+    if !summary.s("error").is_empty(){line(summary.s("error"))?;}
+    if !summary.get("toMe").nil()&&!summary.get("waiting").nil(){
+        line(&format!("待我回答 {} 条，我在等 {} 条。详情：teamlink pending",summary.n("toMe"),summary.n("waiting")))?;
+    }else{line("未能确认当前待答数量。")?;}
+    line(&format!("待发 {} 条，退回 {} 条。{}",counts.n("pending"),counts.n("failed"),if counts.n("pending")>0{"手动补发：teamlink sync"}else{""}))?;
+    if hooks.is_empty(){line("本工作区尚无 hook 运行记录；手动收件用 teamlink inbox。")?;}
+    for h in hooks{line(&format!("hook：{}",h.str()))?;}
+    Ok(summary)
+}
+
+pub fn run(cmd:&str,rest:&[String])->Outcome{
+    let mut opts=match cmd {
+        "notify"=>args::parse(cmd,rest,&["track"],&["summary","type"],&["to","claim"],0)?,
+        "inbox"=>args::parse(cmd,rest,&["all"],&[],&[],0)?,
+        "status"=>args::parse(cmd,rest,&["json"],&[],&[],0)?,
+        "sync"=>args::parse(cmd,rest,&[],&[],&[],0)?,
+        _=>obj!(),
+    };
+    let tree=Tree::find("")?;
+    let track=matches!(cmd,"ask"|"reply")&&rest.iter().any(|a|a=="--track");
+    let items=rest.iter().filter(|s|!(track&&s.as_str()=="--track")).map(V::from).collect::<Vec<_>>();
+    if track{opts.set("track",true);}
+    opts.set("action",cmd);
+    opts.set("args",items);
+    opts.set("usage",args::usage(cmd));
+    opts.set("via",local::origin());
+    opts.set("received",archive::RECEIVED);
+    opts.set("dir",notebook::DIR);
+    if cmd=="facts"{return command::run(&mut Reader{tree},&opts);}
+    let ctx=Context::open(tree)?;
+    if cmd=="status"{return status(&ctx,opts.b("json"));}
+    if cmd=="sync"{return queue::sync(&ctx);}
+    let mut client=Client{ctx,packet:V::Null,deadline:0,answer_ids:V::Null};
+    command::run(&mut client,&opts)
+}

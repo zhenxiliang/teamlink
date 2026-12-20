@@ -1,0 +1,14 @@
+{
+  "notify": "teamlink notify --to <成员名> --summary \"<说明>\" [--claim 文件#符号:变更类型]",
+  "ask": "teamlink ask <成员名> \"<问题>\" [--wait | --wait=秒数] [--anyway]",
+  "fact": "teamlink fact \"<主题>\" [\"<事实>\"] [--from <通知号>] [--basis 本人确认|查证过]",
+  "facts": "teamlink facts [关键词…]",
+  "reply": "teamlink reply <通知号> \"<回答>\" --basis 本人确认|查证过|推测",
+  "setup": "teamlink setup --server <服务器地址> --invite <邀请码> --name <名字> [--claude]",
+  "join": "teamlink join <服务器地址> --invite <邀请码> --name <名字>",
+  "link": "teamlink link [--repo-id <仓库 ID>] [--server <服务器地址>]",
+  "install": "teamlink install [codex|claude]",
+  "inbox": "teamlink inbox [--all]",
+  "pending": "teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]",
+  "thread": "teamlink thread <通知号> [--json]"
+}

@@ -1,0 +1,19 @@
+#!/bin/bash
+# Only reached by the sandboxed Mac toolchain, after Rattle generated the app object.
+set -euo pipefail
+test "$1" = -arch && test "$2" = arm64
+shift 2
+dir=$(cd "$(dirname "$0")" && pwd)
+cd "$dir"
+target=arm64-apple-macos13.0
+cache="$RATTLE_STORE/swift"
+mkdir -p "$cache"
+key=$( { xcrun swiftc --version 2>&1; xcrun --show-sdk-version; shasum -a 256 ./*.swift ./teamlink-link; } | shasum -a 256 | cut -d ' ' -f 1 )
+obj="$cache/$key.o"
+if [ ! -f "$obj" ]; then
+    xcrun swiftc -swift-version 5 -target "$target" -module-name TeamLinkPlatform \
+        -file-prefix-map "$dir=." -parse-as-library -O -whole-module-optimization -warnings-as-errors \
+        -module-cache-path "$CLANG_MODULE_CACHE_PATH" -emit-object ./*.swift -o "$TMPDIR/platform.o"
+    mv "$TMPDIR/platform.o" "$obj"
+fi
+xcrun swiftc -target "$target" "$@" "$obj" -lsqlite3

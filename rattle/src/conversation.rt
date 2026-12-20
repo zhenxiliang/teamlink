@@ -1,6 +1,6 @@
 //! A receipt is not a reply. These projections are read-only: they neither
 //! advance delivery cursors nor clear acknowledgements, even in a new session.
-use crate::{effect, fail, render, Fault, Outcome, V};
+use crate::{Port, fail, render, Fault, Outcome, V};
 
 const USAGE: &str = "用法：teamlink pending [--to-me|--waiting] [--limit 1..50] [--page 1..10000] [--json]；teamlink thread <通知号> [--json]";
 
@@ -124,7 +124,7 @@ fn show_thread(data: &V) -> String {
     lines.join("\n")
 }
 
-pub fn command(x: &V) -> Outcome {
+pub fn command(io: &mut dyn Port, x: &V) -> Outcome {
     let kind = x.s("action");
     let mut json = false;
     let mut q = obj!("kind":kind);
@@ -149,13 +149,13 @@ pub fn command(x: &V) -> Outcome {
         q.set("limit",p.n("limit").to_string());
         q.set("page",p.n("page").to_string());
     }
-    let result=effect("inspect",q.clone())?;
+    let result=io.effect("inspect",q.clone())?;
     if (kind=="pending" && (!result.get("items").is_list() || result.n("page")!=p.n("page") || result.n("limit")!=p.n("limit")))
         || (kind=="thread" && (!result.get("answers").is_list() || result.get("root").s("id").is_empty())) {
         return Err(fail(502,"服务器返回的对话记录不完整"));
     }
     let text=if json {result.encode()} else if kind=="pending" {show_pending(&result,&q)} else {show_thread(&result)};
-    effect("print",V::from(text))
+    io.effect("print",V::from(text))
 }
 
 pub fn run(x: &V) -> Outcome {

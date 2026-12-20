@@ -1,0 +1,138 @@
+//! Durable per-worktree FIFO. A lost receipt never changes the idempotency key.
+//! Neither retry nor 'sync' forwards the local routing stamp to the network.
+use crate::{archive,fail,local::{self,Context},outgoing,platform::{call,line,mono,now},Outcome,V};
+
+const OUTBOX:&str=".team/outbox";
+
+fn files(path:&str)->Outcome {
+    Ok(V::List(local::list(path)?.list().iter().filter(|n|n.str().ends_with(".json")).cloned().collect()))
+}
+pub fn counts(ctx:&Context)->Outcome {
+    let dir=ctx.tree.file(OUTBOX);
+    Ok(obj!("pending":files(&dir)?.list().len(),"failed":files(&format!("{dir}/failed"))?.list().len()))
+}
+pub fn backoff(ctx:&Context)->bool {
+    let flag=local::json(&ctx.tree.data("backoff.json")).unwrap_or(V::Null);
+    let left=flag.n("until").saturating_sub(now());
+    (1..=60000).contains(&left)&&(!flag.has("owner")||ctx.owns(flag.get("owner")))
+}
+pub fn delay(ctx:&Context,reason:&str)->Outcome{
+    local::save(&ctx.tree.data("backoff.json"),&obj!("until":now()+60000,"at":local::timestamp()?,"reason":reason,"owner":ctx.owner()))
+}
+pub fn timed(mut response:V)->V{
+    let mut presence=response.a("presence").to_vec();
+    for p in &mut presence{
+        let last=local::millis(p.s("lastSeenAt"));
+        p.set("minutes",if last>0{((now()-last)/60000).max(1)}else{1});
+    }
+    response.set("presence",presence);
+    response
+}
+pub fn enqueue(ctx:&Context,packet:&V)->Outcome{
+    let dir=ctx.tree.file(OUTBOX);
+    let _=ctx.tree.exclude(&[".team/"]);
+    local::locked(&format!("{dir}/.enqueue.lock"),500,||{
+        let cursor=format!("{dir}/.sequence");
+        let mut last=local::json(&cursor)?.int();
+        if last<=0{
+            for n in files(&dir)?.list(){
+                last=last.max(n.str().split('-').next().unwrap_or("").parse::<i64>().unwrap_or(0));
+            }
+        }
+        if last>=9999999999999{return Err(fail(400,"发件箱序号异常，请检查 .team/outbox/.sequence"));}
+        let seq=now().max(last+1);
+        local::save(&cursor,&V::from(seq))?;
+        let path=format!("{dir}/{seq}-{}.json",local::uuid()?);
+        let mut record=packet.clone();
+        record.set("_local",ctx.owner());
+        call("write",obj!("path":path,"text":record.encode(),"new":true))
+    })?;
+    let _=archive::mark(ctx,packet,"queued","");
+    let queued="暂时连不上服务器：已暂存在 .team/outbox/，尚未送达。恢复连接后运行 teamlink sync，或由已启用的 hook 补发。";
+    let behind="前面还有消息未补发。这条已按顺序暂存，尚未送达。运行 teamlink sync 可一起补发。";
+    Ok(obj!("installed":false,"texts":obj!("behind":behind,"missing":queued,"idle":queued,"queued":queued,"stuck":queued)))
+}
+
+fn reject(dir:&str,name:&str)->Outcome {
+    call("move",obj!("path":format!("{dir}/{name}"),"dest":format!("{dir}/failed/{name}")))
+}
+
+fn drain(ctx:&Context,dir:&str,deadline:i64)->Outcome {
+    let tracked=local::git(&ctx.tree.root,&["ls-files","-z","--",OUTBOX])?;
+    if tracked.nil()||!tracked.str().is_empty(){return Err(fail(409,"发件箱必须是未纳入 Git 的本机目录；本次未补发。"));}
+    let mut notes=Vec::new();
+    let mut sent=0;
+    let mut rejected=0;
+    let mut held=String::new();
+    let mut status=0;
+    let mut offline=false;
+    for name in files(dir)?.list(){
+        if deadline-mono()<50 {held="本轮补发时间已用完，剩余原件已保留。".to_string();break;}
+        let name=name.str();
+        let file=format!("{dir}/{name}");
+        let raw=local::read(&file)?;
+        if raw.nil(){continue;}
+        let Some(mut body)=crate::value::external(raw.str()).filter(V::is_map)else{
+            reject(dir,name)?;
+            notes.push(obj!("kind":"rejected","text":"发件箱里有损坏的 JSON，未发送，原件已移到 failed/。"));
+            rejected+=1;
+            continue;
+        };
+        if (body.has("_local")&&!ctx.owns(body.get("_local"))) || body.s("repoId")!=ctx.repo{
+            held="服务器、仓库或成员已变化，旧消息已保留。请切回原身份补发。".to_string();
+            continue;
+        }
+        if body.s("clientId").is_empty(){
+            body.set("clientId",local::uuid()?);
+            local::save(&file,&body)?;
+        }
+        if let V::Map(ref mut pairs)=body {pairs.retain(|(k,_)|k!="_local");}
+        let mut attempt=obj!("action":"retry","payload":&body);
+        match ctx.request("send",body.clone(),(deadline-mono()).min(8000)){
+            Ok(reply)=>attempt.set("response",timed(reply)),
+            Err(e)=>{
+                if e.status==0 {held=e.message;status=0;offline=true;break;}
+                let reason=e.message.strip_prefix("这条消息没有发出：").unwrap_or(&e.message);
+                attempt.set("status",if e.status<0{502}else{e.status});
+                attempt.set("reason",reason);
+            }
+        }
+        let decision=outgoing::retry(&attempt)?;
+        let state=decision.s("state");
+        match state{
+            "sent"=>{local::remove(&file)?;sent+=1;}
+            "rejected"=>{reject(dir,name)?;rejected+=1;}
+            _=>{held=decision.s("text").to_string();status=attempt.n("status");break;}
+        }
+        let _=archive::mark(ctx,&body,state,attempt.s("reason"));
+        if !decision.s("text").is_empty(){
+            notes.push(obj!("text":decision.get("text"),"kind":if state=="sent"{"offline"}else{"rejected"}));
+        }
+    }
+    if held.is_empty(){
+        let _=local::remove(&ctx.tree.data("stuck.json"));
+        if sent>0||rejected>0 {let _=local::remove(&ctx.tree.data("backoff.json"));}
+    }else if status!=0{
+        let path=ctx.tree.data("stuck.json");
+        let old=local::json(&path).unwrap_or(V::Null);
+        let since=if sent==0&&old.n("since")>0 {old.n("since")}else{now()};
+        let _=local::save(&path,&obj!("reason":&held,"since":since,"at":now(),"reportedAt":old.n("reportedAt"),"persistent":matches!(status,401|426)));
+    }
+    Ok(obj!("sent":sent,"rejected":rejected,"notes":notes,"hold":held,"status":status,"offline":offline))
+}
+
+pub fn flush(ctx:&Context,deadline:i64)->Outcome{
+    let dir=ctx.tree.file(OUTBOX);
+    if files(&dir)?.list().is_empty(){return Ok(obj!("sent":0,"rejected":0));}
+    local::locked(&format!("{dir}/.flushing"),0,||drain(ctx,&dir,deadline))
+}
+
+pub fn sync(ctx:&Context)->Outcome {
+    let result=flush(ctx,mono()+30000)?;
+    let left=counts(ctx)?;
+    line(&format!("补发成功 {} 条，退回 {} 条，待发 {} 条。",result.n("sent"),result.n("rejected"),left.n("pending")))?;
+    for note in result.a("notes"){line(note.s("text"))?;}
+    if !result.s("hold").is_empty(){return Err(fail(503,result.s("hold")));}
+    if result.n("rejected")>0{return Err(fail(422,"请检查 .team/outbox/failed/ 原件。"));}
+    Ok(V::Null)
+}

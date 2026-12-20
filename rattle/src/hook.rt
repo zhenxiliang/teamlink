@@ -1,7 +1,7 @@
 //! Client-side event dispatcher. This file never sees a device key, an
 //! arbitrary filesystem path or a URL. The host commits delivery only after
 //! the consumer accepts the output. A rejected retry precedes ordinary notes.
-use crate::{effect, fail, render, Outcome, V};
+use crate::{Port, fail, render, Outcome, V};
 use std::collections::HashSet;
 
 const NOTE_LIMIT: usize = 800;
@@ -59,15 +59,15 @@ fn finish(batch: &V, rejected: bool) -> String {
     format!("结束之前：{}。", todo.join("；"))
 }
 
-fn stop(x: &V) -> Outcome {
+fn stop(io: &mut dyn Port, x: &V) -> Outcome {
     let backoff = x.b("backoff");
-    if !backoff { effect("flush", V::Null)?; }
-    if x.b("active") || effect("blocked", V::Null)?.yes() {
-        if !backoff { effect("acks", V::Null)?; }
+    if !backoff { io.effect("flush", V::Null)?; }
+    if x.b("active") || io.effect("blocked", V::Null)?.yes() {
+        if !backoff { io.effect("acks", V::Null)?; }
         return Ok(obj!("retain":true));
     }
-    let batch = effect("deliver", V::from("stopCheck"))?;
-    let items = effect("notes", V::Null)?;
+    let batch = io.effect("deliver", V::from("stopCheck"))?;
+    let items = io.effect("notes", V::Null)?;
     let rejected = items.list().iter().any(|v| v.s("kind") == "rejected");
     if !batch.b("hasMessages") && !rejected { return Ok(obj!("output":"")); }
     let messages = if batch.b("hasMessages") { batch.s("text") } else { "" };
@@ -76,36 +76,36 @@ fn stop(x: &V) -> Outcome {
     Ok(obj!("output":output,"block":true))
 }
 
-fn event(x: &V) -> Outcome {
+fn event(io: &mut dyn Port, x: &V) -> Outcome {
     let name = match x.s("event") {
         "session-end" => {
             // End first, even in backoff: the last acknowledgements travel with it.
-            effect("end", V::Null)?;
-            effect("flush", V::Null)?;
+            io.effect("end", V::Null)?;
+            io.effect("flush", V::Null)?;
             return Ok(obj!("retain":true));
         }
-        "stop" => return stop(x),
+        "stop" => return stop(io, x),
         "session-start" => "SessionStart",
         "prompt" => "UserPromptSubmit",
         "post-tool" => "PostToolUse",
         _ => return Ok(obj!("output":"")),
     };
-    effect("touch", V::from(x.s("event") == "prompt"))?;
+    io.effect("touch", V::from(x.s("event") == "prompt"))?;
     let start = x.s("event") == "session-start";
-    if !x.b("backoff") { effect("flush", V::Null)?; }
+    if !x.b("backoff") { io.effect("flush", V::Null)?; }
     let batch = if start || !x.b("backoff") {
-        effect("deliver", V::from(if start { "start" } else { "activity" }))?
+        io.effect("deliver", V::from(if start { "start" } else { "activity" }))?
     } else { V::Null };
-    let items = effect("notes", V::Null)?;
+    let items = io.effect("notes", V::Null)?;
     let text = join(&[&notes(items.list(), true), batch.s("text")]);
     if text.is_empty() { return Ok(obj!("output":"")); }
     let content = obj!("hookEventName":name,"additionalContext":text);
     Ok(obj!("output":obj!("hookSpecificOutput":content).encode()))
 }
 
-pub fn run(x: &V) -> Outcome {
+pub fn run(io: &mut dyn Port, x: &V) -> Outcome {
     match x.s("action") {
-        "event" => event(x),
+        "event" => event(io, x),
         "notes" => Ok(V::from(notes(x.a("notes"), x.b("hint")))),
         _ => Err(fail(400, "unknown hook operation")),
     }

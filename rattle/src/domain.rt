@@ -1,0 +1,21 @@
+//! Shared domain boundary. All I/O goes through a per-operation capability.
+//! No global dispatcher, global identity, shared worktree or ambient SQL.
+use crate::V;
+
+macro_rules! obj {
+    ($($key:literal : $value:expr),* $(,)?) => {
+        crate::value::V::Map(vec![$(($key.to_string(), crate::value::V::from($value))),*])
+    }
+}
+
+#[derive(Debug)]
+pub struct Fault { pub status: i32, pub message: String }
+pub type Outcome = Result<V, Fault>;
+
+pub fn fail(status: i32, message: impl Into<String>) -> Fault {
+    Fault { status, message: message.into() }
+}
+
+pub trait Port {
+    fn effect(&mut self, name: &str, input: V) -> Outcome;
+}

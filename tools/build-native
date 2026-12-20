@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Build a self-contained Apple Silicon CLI. No npm, Node, curl, package manager or Docker."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import runpy
+import shutil
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = runpy.run_path(str(ROOT/'tools/rattle-mac'))
+CACHE = TOOLS['CACHE']
+DEST = ROOT/'bin/standalone/darwin-arm64'
+
+
+def digest(f):
+    return hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+def build_inputs():
+    result = [ROOT/'tools/rattle-mac', ROOT/'tools/build-native', ROOT/'native/macos/teamlink-link']
+    result += sorted(p for p in (ROOT/'rattle/src').glob('*.rt') if p.name != 'main.rt')
+    result += sorted((ROOT/'native').glob('*.rt'))
+    result += sorted((ROOT/'native/macos').glob('*.swift'))
+    result += sorted((ROOT/'src/shared/contracts').glob('*.*'))
+    result += sorted((ROOT/'src/server/sql').glob('*.sql'))
+    result += sorted((ROOT/'native/assets').glob('*.*'))
+    return result
+
+
+def source_hash():
+    rows = [(str(f.relative_to(ROOT)), digest(f)) for f in build_inputs()]
+    return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest()
+
+
+def notice(src):
+    names = ['LICENSE','NOTICE'] + sorted(str(p.relative_to(src)) for p in (src/'library').rglob('*')
+        if p.is_file() and re.fullmatch(r'(LICENSE|LICENCE|COPYING|NOTICE)([-.].*)?', p.name, re.I))
+    data = 'Rattle · Copyright 2026 Anthropic PBC. See individual notices below.\n\n'
+    return data + '\n'.join(f'--- Rattle/{name} ---\n{(src/name).read_text()}' for name in names)
+
+
+def inputs(stage):
+    # Compile exactly the same domain sources and SQL on both transports.
+    embeds = []
+    for file in build_inputs():
+        if file.is_symlink() or not file.is_file():
+            raise SystemExit('invalid build input: '+str(file))
+        if file.name == 'routes.json':
+            rows = json.loads(file.read_text())
+            seen = set()
+            entries = []
+            for k,(method,path) in rows.items():
+                if not (re.fullmatch(r'\w+',k) and method in ('GET','POST') and re.fullmatch('/[a-zA-Z0-9/-]+',path)) or (method,path) in seen:
+                    raise SystemExit('invalid route: '+k)
+                seen.add((method,path))
+                entries.append(f'("{k}","{method}","{path}")')
+            embeds.append('pub const ROUTES: &[(&str,&str,&str)] = &['+','.join(entries)+'];')
+        elif file.name == 'usage.json':
+            rows = json.loads(file.read_text())
+            if not rows: raise SystemExit('Missing CLI usage')
+            usage = ','.join('("'+k+'",r#"'+u+'"#)' for k,u in rows.items())
+            embeds.append('pub const USAGE: &[(&str,&str)] = &['+usage+'];')
+        elif file.suffix in ('.sql','.md','.json','.txt'):
+            name = file.stem.upper().replace('-','_')
+            text = file.read_text()
+            if '"####' in text or not re.fullmatch('[A-Z_0-9]+', name):
+                raise SystemExit('invalid embedded asset: '+str(file))
+            embeds.append(f'pub const {name}: &str = r####"{text}"####;')
+        elif file.parent.name != 'tools':
+            out = stage/file.name
+            if out.exists():
+                raise SystemExit('duplicate staged filename: '+file.name)
+            shutil.copyfile(file, out)
+    (stage/'assets.rt').write_text('\n'.join(embeds)+'\n')
+    (stage/'app.crates').write_text('teamlink_app app.rt std\n')
+    (stage/'teamlink-link').chmod(0o755)
+
+
+def validate(path):
+    exe = path/'teamlink'
+    data = json.loads((path/'manifest.json').read_text())
+    expect = {'abi': 1, 'target': 'darwin-arm64','proved':False, 'sources':source_hash(),
+              'compiler':TOOLS['SHA'], 'sha256':digest(exe),'notices':digest(path/'NOTICES.txt')}
+    if data != expect or any((path/p).is_symlink() for p in ['manifest.json','teamlink','NOTICES.txt']):
+        raise SystemExit('原生程序、源码或声明文件不匹配，请重新构建。')
+    if str(ROOT.parent).encode() in exe.read_bytes() and len(str(ROOT.parent))>8:
+        raise SystemExit('绝对路径不应随程序分发')
+    sp.run(['codesign','--verify','--strict',exe],check=True)
+    with tempfile.TemporaryDirectory() as home:
+        sp.run([exe,'--self-check'],cwd=home,env={'PATH':'/usr/bin:/bin','HOME':home,'TMPDIR':home},timeout=20,check=True)
+    print('validated',exe,exe.stat().st_size,data['sha256'])
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check',action='store_true',help='verify the current output without rebuilding')
+    args=parser.parse_args()
+    if platform.system()!='Darwin' or platform.machine()!='arm64':
+        raise SystemExit('需要 Apple Silicon Mac')
+    if args.check:
+        validate(DEST)
+        return
+    _,src=TOOLS['check'](CACHE)
+    before=source_hash()
+    DEST.parent.mkdir(parents=True, exist_ok=True)
+    (ROOT/'build').mkdir(exist_ok=True)
+    stage=Path(tempfile.mkdtemp(prefix='app-',dir=ROOT/'build')).resolve()
+    old=stage/'previous'
+    try:
+        inputs(stage)
+        package=stage/'darwin-arm64'
+        package.mkdir()
+        exe=package/'teamlink'
+        TOOLS['build'](stage/'app.crates',exe,CACHE.parent/'rattle-build'/TOOLS['SHA'][:12],linker=stage/'teamlink-link')
+        (package/'NOTICES.txt').write_text(notice(src))
+        meta={'abi':1,'proved':False,'target':'darwin-arm64','sources':before,'compiler':TOOLS['SHA'],
+              'sha256':digest(exe),'notices':digest(package/'NOTICES.txt')}
+        (package/'manifest.json').write_text(json.dumps(meta,indent=2)+'\n')
+        validate(package)
+        if DEST.is_symlink(): raise SystemExit('不替换符号链接')
+        if DEST.exists(): DEST.rename(old)
+        try: package.rename(DEST)
+        except BaseException:
+            if old.exists(): old.rename(DEST)
+            raise
+        if old.exists(): shutil.rmtree(old)
+        print(DEST/'teamlink')
+    finally:
+        if not old.exists(): shutil.rmtree(stage)
+        else: print('保留了旧版本：',old)
+
+
+if __name__=='__main__':
+    main()

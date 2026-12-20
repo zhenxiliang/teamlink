@@ -6,22 +6,8 @@ export interface Policy {
   allowDomains: string[];
 }
 
-export const DEFAULT_POLICY: Policy = {
-  allowDomains: [
-    'localhost',
-    '127.0.0.1',
-    'github.com',
-    'githubusercontent.com',
-    'gitlab.com',
-    'gitee.com',
-    'npmjs.org',
-    'npmjs.com',
-    'npmmirror.com',
-    'pypi.org',
-    'pythonhosted.org',
-    'nodejs.org',
-  ],
-};
+import defaults from './contracts/defaults.json' with { type: 'json' };
+export const DEFAULT_POLICY: Policy = defaults;
 
 /** 域名在不在名单里（含子域名）。 */
 export function domainAllowed(host: string, allow: string[]): boolean {

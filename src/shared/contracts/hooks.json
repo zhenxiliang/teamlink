@@ -1,0 +1,59 @@
+{
+  "codex": [
+    {
+      "event": "SessionStart",
+      "arg": "session-start",
+      "matcher": "startup|resume",
+      "timeout": 10
+    },
+    {
+      "event": "UserPromptSubmit",
+      "arg": "prompt",
+      "timeout": 10
+    },
+    {
+      "event": "PostToolUse",
+      "arg": "post-tool",
+      "matcher": "apply_patch|Bash|mcp__.*",
+      "timeout": 10
+    },
+    {
+      "event": "Stop",
+      "arg": "stop",
+      "timeout": 10
+    },
+    {
+      "event": "SessionEnd",
+      "arg": "session-end",
+      "timeout": 3
+    }
+  ],
+  "claude": [
+    {
+      "event": "SessionStart",
+      "arg": "session-start",
+      "timeout": 10
+    },
+    {
+      "event": "UserPromptSubmit",
+      "arg": "prompt",
+      "timeout": 10
+    },
+    {
+      "event": "PostToolUse",
+      "arg": "post-tool",
+      "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|WebFetch|WebSearch|mcp__.*",
+      "timeout": 10
+    },
+    {
+      "event": "Stop",
+      "arg": "stop",
+      "timeout": 10
+    },
+    {
+      "event": "SessionEnd",
+      "arg": "session-end",
+      "timeout": 3
+    }
+  ]
+}

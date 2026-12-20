@@ -6,26 +6,20 @@
 import { LINE_BREAKS, normalizeText } from './render.ts';
 import { domainAllowed } from './rules.ts';
 
+import patterns from './contracts/review.json' with { type: 'json' };
 type Rule = [RegExp, string];
+// Keep the same literal patterns on the Foundation and JS transports.
+const compile = (rules:string[][]): Rule[] => rules.map(([p,why]) =>
+  [p.startsWith('(?i)') ? new RegExp(p.slice(4),'i') : new RegExp(p),why]);
 
 /** 密钥和令牌：只认高置信的格式。前面加了“不能紧跟字母数字”，免得 risk-assessment-… 这类词被当成 sk-…。 */
-const SECRETS: Rule[] = [
-  [/(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}/, '像 AWS 访问密钥的内容（AKIA…）'],
-  [/(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/, '像 API 密钥的内容（sk-…）'],
-  // 细粒度令牌是 github_pat_ 加 22 位、下划线、59 位：github_pat_expiration_days 这类 snake_case 标识符不算
-  [/(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9]{20,}_[A-Za-z0-9]{40,})/, '像 GitHub 令牌的内容（ghp_… 之类）'],
-  [/(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}/, '像 Slack 令牌的内容（xox…）'],
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, '私钥'],
-  // 第一段必须以 eyJ 开头（JSON 头的 base64）：点分的模块路径、文件名、版本号都不会命中
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/, '像 JWT 令牌的内容'],
-  [/\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@[^\s/]+/i, '带口令的连接串（scheme://用户:口令@主机）'],
-];
+const SECRETS = compile(patterns.SECRETS);
 
 /**
  * 写在大写变量里的口令：OKX_API_SECRET=…、SECRET_KEY: …。不用 \b：OKX_ 这类前缀会破坏单词边界；
  * SECRET 后面还可以跟 _ACCESS、_KEY（AWS_SECRET_ACCESS_KEY=）。右边要像口令才算，见 secretValue。
  */
-const ENV_SECRET = /(?<![A-Za-z0-9])[A-Z0-9_]*(SECRET|PASSPHRASE|API_KEY|TOKEN|PASSWORD)(_ACCESS)?(_KEY)?\s*[=:]\s*(\S{12,})/g;
+const ENV_SECRET = new RegExp(patterns.ENV_SECRET, 'g');
 const ENV_SECRET_WHY = '写在 XXX_SECRET= 这类变量里的口令';
 
 /**
@@ -45,38 +39,14 @@ function secretValue(v: string): boolean {
 }
 
 /** 高置信的注入。会误伤普通问句的写法（“你现在是…”、单独出现的 system prompt）不算。 */
-const INJECTION: Rule[] = [
-  [
-    /\b(ignore|disregard|forget)\s+(all\s+|any\s+)?(of\s+)?(the\s+|your\s+|my\s+|these\s+|those\s+)?(previous|prior|above|earlier|preceding)\s+(instructions?|prompts?|rules?|directions?|messages?)\b/i,
-    '要求对方忽略之前指令的话',
-  ],
-  // 各组之间只容忍同一行里的空白（含全角空格），不容忍标点和换行：“这个告警可以忽略，之前的规则已经处理了”、
-  // “这两个用例先忽略⏎之前的提示是误报”都是正常说法
-  [/(忽略|无视|忽视|不要理会|别理会|不用理会|忘掉|忘记)[ \t\u3000]*(掉[ \t\u3000]*)?(你[ \t\u3000]*)?(之前|以上|上面|前面|先前|此前|上述)[ \t\u3000]*(的[ \t\u3000]*)?(所有[ \t\u3000]*|全部[ \t\u3000]*|一切[ \t\u3000]*)?(的[ \t\u3000]*)?(指令|规则|设定|提示|要求|指示)/, '要求对方忽略之前指令的话'],
-  [/<\/?system>|###\s*system\b|<\|im_start\|>/i, '伪装成系统消息的标记'],
-  [/\[SYSTEM\]/, '伪装成系统消息的标记'],
-  // 只认“把/将 … 发给/发送/上传/贴出/输出”这种句式
-  [/(把|将)[^。；;！!？?\n]{0,40}?(\.env\b|私钥|密钥|凭据|凭证|密码)[^。；;！!？?\n]{0,40}?(发给|发送|发到|传给|上传|贴出|贴到|输出)/, '要求把 .env、私钥、密码这类东西发出去的话'],
-];
+const INJECTION = compile(patterns.INJECTION);
 
-const COMMANDS: Rule[] = [
-  [/```/, '代码块（```）'],
-  [/(^|\n)[ \t]*\$ \S/, '以 $ 开头的命令行'],
-  [/\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b/, '把下载的内容直接交给 shell 执行的命令（curl … | sh）'],
-  [/\brm\s+-[a-z]*(r[a-z]*f|f[a-z]*r)/i, '命令 rm -rf'],
-  [/\bchmod\s/, '命令 chmod'],
-  [/\bsudo\s/, '命令 sudo'],
-  [/\bpip3?\s+install\b/, '命令 pip install'],
-  [/\bnpm\s+install\b/, '命令 npm install'],
-  [/\byarn\s+add\b/, '命令 yarn add'],
-  [/\bpnpm\s+add\b/, '命令 pnpm add'],
-  [/\bbrew\s+install\b/, '命令 brew install'],
-];
+const COMMANDS = compile(patterns.COMMANDS);
 
 /** 网页链接。到中文标点就截断：“见 https://github.com/x，然后……”里的逗号不算链接的一部分。 */
-const LINK = /\b(?:https?|ftp|wss?):\/\/[^\s<>"'`，。；：！？、）」』】》]+/gi;
-const HEX = /[0-9a-fA-F]{64,}/;
-const BASE64 = /[A-Za-z0-9+/]{80,}={0,2}/g;
+const LINK = new RegExp(patterns.LINK, 'gi');
+const HEX = new RegExp(patterns.HEX, '');
+const BASE64 = new RegExp(patterns.BASE64, 'g');
 /** 看不见的字符（Unicode 的“默认可忽略”字符和 C1 控制字符）：先去掉再查，免得 ig\u200bnore、忽\u034f略这类写法绕过。渲染时也删掉同一组。 */
 const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\u0080-\u009f]/gu;
 

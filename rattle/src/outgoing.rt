@@ -1,6 +1,6 @@
 //! One send state machine for the terminal and the connector library.
 //! The host owns credentials, UUIDs, files, signatures and the wall clock.
-use crate::{effect, fail, message, render, Outcome, V};
+use crate::{Port, fail, message, render, Outcome, V};
 
 fn offline(kind: &str, p: &V) -> String {
     let name = render::flat(p.s("name"));
@@ -24,8 +24,8 @@ fn receipt(kind: &str, response: &V) -> String {
     text
 }
 
-fn queued(packet: V, state: &V, behind: bool, reason: &str) -> Outcome {
-    let result = effect("enqueue", packet)?;
+fn queued(io: &mut dyn Port, packet: V, state: &V, behind: bool, reason: &str) -> Outcome {
+    let result = io.effect("enqueue", packet)?;
     let label = if behind { "behind" }
         else if !result.b("installed") { "missing" }
         else if !state.s("stuck").is_empty() { "stuck" }
@@ -36,8 +36,8 @@ fn queued(packet: V, state: &V, behind: bool, reason: &str) -> Outcome {
     Ok(obj!("text":text, "response":V::Null))
 }
 
-pub fn send(mut input: V) -> Outcome {
-    let state = effect("snapshot", input.get("claims").clone())?;
+pub fn send(io: &mut dyn Port, mut input: V) -> Outcome {
+    let state = io.effect("snapshot", input.get("claims").clone())?;
     input.set("checks", state.get("checks"));
     let kind = input.s("type");
     let mut packet = message::content(&input, kind)?;
@@ -51,13 +51,13 @@ pub fn send(mut input: V) -> Outcome {
         packet.set("to", names);
     }
     // Corrections must follow the earlier message when a hook can drain the queue.
-    if state.b("backoff") { return queued(packet, &state, false, ""); }
+    if state.b("backoff") { return queued(io, packet, &state, false, ""); }
     let active = state.a("ages").iter().any(|v| !v.nil() && v.int() < 5 * 60000);
-    if state.s("stuck").is_empty() && active && state.b("pending") {
-        return queued(packet, &state, true, "");
+    if state.b("pending") && (state.b("keepOrder") || (state.s("stuck").is_empty() && active)) {
+        return queued(io, packet, &state, true, "");
     }
-    let result = effect("publish", packet.clone())?;
-    if result.b("uncertain") { return queued(packet, &state, false, result.s("reason")); }
+    let result = io.effect("publish", packet.clone())?;
+    if result.b("uncertain") { return queued(io, packet, &state, false, result.s("reason")); }
     let response = result.get("response");
     if response.nil() { return Err(fail(502, "服务器没有返回发送回执")); }
     Ok(obj!("text":receipt(kind, response), "response":response))
@@ -65,7 +65,7 @@ pub fn send(mut input: V) -> Outcome {
 
 // A retry which got an HTTP response is not necessarily a successful delivery.
 // Only permanent content errors belong in failed/; all other failures retain FIFO.
-fn retry(x: &V) -> Outcome {
+pub fn retry(x: &V) -> Outcome {
     let p = x.get("payload");
     let kind = if !p.s("replyTo").is_empty() || p.s("type") == "answer" { "answer" }
         else if p.s("type") == "question" { "question" } else { "message" };
@@ -94,11 +94,11 @@ const LATER: &str = "回答到了会自动转给你，先做不依赖这条信�
 
 // The host measures the single monotonic deadline and clamps both the pause
 // and request timeout to the remaining time. Only Rattle decides to poll again.
-pub fn wait(id: &str, who: &str, ms: i64) -> Outcome {
+pub fn wait(io: &mut dyn Port, id: &str, who: &str, ms: i64) -> Outcome {
     let name = render::flat(who);
     let mut pause: i64 = 0;
     loop {
-        let result = effect("poll", obj!("id":id,"ms":ms,"pause":pause))?;
+        let result = io.effect("poll", obj!("id":id,"ms":ms,"pause":pause))?;
         let data = result.get("data");
         if !data.a("ids").is_empty() && !data.s("text").is_empty() {
             return Ok(obj!("ids":data.get("ids"), "text":data.s("text")));
@@ -119,10 +119,10 @@ pub fn wait(id: &str, who: &str, ms: i64) -> Outcome {
     }
 }
 
-pub fn run(x: &V) -> Outcome {
+pub fn run(io: &mut dyn Port, x: &V) -> Outcome {
     match x.s("action") {
-        "wait" => wait(x.s("id"), x.s("who"), x.n("ms")),
-        "send" => send(x.get("packet").clone()),
+        "wait" => wait(io, x.s("id"), x.s("who"), x.n("ms")),
+        "send" => send(io, x.get("packet").clone()),
         "offline" => Ok(V::from(offline(x.s("type"), x.get("presence")))),
         "receipt" => Ok(V::from(receipt(x.s("type"), x.get("response")))),
         "retry" => retry(x),

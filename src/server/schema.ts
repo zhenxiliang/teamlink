@@ -2,7 +2,7 @@
 // 打开库时先迁移、再建表；迁移失败就回滚、报错，不带着旧结构继续跑。
 // 2 → 3 只加列（送达确认 acked_at、交出次数 attempts、消息来源 via），原地做，不用备份。
 
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { Claim } from '../shared/protocol.ts';
 import { claimError, MAX_CLAIMS, MAX_SUMMARY_CHARS } from '../shared/protocol.ts';
@@ -11,40 +11,7 @@ import type { Notice, Store } from './db.ts';
 export const SCHEMA_VERSION = 3;
 
 /** members、devices、invites 沿用旧表（git_email、handle 这些可空列留着不用）。 */
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS members (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, git_email TEXT, handle TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS devices (
-  id TEXT PRIMARY KEY, member_id TEXT NOT NULL, public_key TEXT NOT NULL, name TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS invites (code TEXT PRIMARY KEY, created_at TEXT NOT NULL, used_by TEXT, expires_at TEXT, member_id TEXT);
-CREATE TABLE IF NOT EXISTS repos (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions (
-  id TEXT PRIMARY KEY, member_id TEXT NOT NULL, repo_id TEXT NOT NULL, tool TEXT NOT NULL,
-  started_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, ended_at TEXT
-);
-CREATE INDEX IF NOT EXISTS sessions_repo_seen ON sessions(repo_id, last_seen_at);
-CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id, repo_id);
-CREATE TABLE IF NOT EXISTS notices (
-  id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, sender_member_id TEXT NOT NULL, sender_session_id TEXT,
-  type TEXT NOT NULL CHECK (type IN ('message', 'question', 'answer')), summary TEXT NOT NULL,
-  claims TEXT NOT NULL DEFAULT '[]', to_names TEXT NOT NULL DEFAULT '[]', reply_to TEXT, client_id TEXT,
-  created_at TEXT NOT NULL, via TEXT, basis TEXT,
-  UNIQUE (sender_member_id, client_id)
-);
-CREATE INDEX IF NOT EXISTS notices_session ON notices(sender_session_id, created_at);
-CREATE INDEX IF NOT EXISTS notices_created ON notices(created_at);
-CREATE INDEX IF NOT EXISTS notices_sender ON notices(sender_member_id, created_at);
-CREATE INDEX IF NOT EXISTS notices_reply ON notices(reply_to, created_at) WHERE type = 'answer';
-CREATE TABLE IF NOT EXISTS recipients (
-  notice_id TEXT NOT NULL, member_id TEXT NOT NULL, delivered_at TEXT, delivered_session TEXT,
-  acked_at TEXT, attempts INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (notice_id, member_id)
-);
-CREATE INDEX IF NOT EXISTS recipients_member ON recipients(member_id, delivered_at);
-CREATE INDEX IF NOT EXISTS recipients_unacked ON recipients(member_id, acked_at);
-`;
+const SCHEMA = readFileSync(new URL('./sql/schema.sql', import.meta.url), 'utf8');
 
 /** 升级时整个删掉的旧表（git 分析、告警、审计、订阅、活动记录，以及要换结构的会话和通知）。 */
 const OLD_TABLES = ['activity', 'alerts', 'audit', 'subscriptions', 'branch_heads', 'sessions', 'notices', 'recipients'];

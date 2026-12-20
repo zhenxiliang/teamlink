@@ -1,0 +1,104 @@
+{
+  "SECRETS": [
+    [
+      "(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}",
+      "像 AWS 访问密钥的内容（AKIA…）"
+    ],
+    [
+      "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}",
+      "像 API 密钥的内容（sk-…）"
+    ],
+    [
+      "(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9]{20,}_[A-Za-z0-9]{40,})",
+      "像 GitHub 令牌的内容（ghp_… 之类）"
+    ],
+    [
+      "(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}",
+      "像 Slack 令牌的内容（xox…）"
+    ],
+    [
+      "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+      "私钥"
+    ],
+    [
+      "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+      "像 JWT 令牌的内容"
+    ],
+    [
+      "(?i)\\b[a-z][a-z0-9+.-]*:\\/\\/[^\\s/@:]+:[^\\s/@]+@[^\\s/]+",
+      "带口令的连接串（scheme://用户:口令@主机）"
+    ]
+  ],
+  "INJECTION": [
+    [
+      "(?i)\\b(ignore|disregard|forget)\\s+(all\\s+|any\\s+)?(of\\s+)?(the\\s+|your\\s+|my\\s+|these\\s+|those\\s+)?(previous|prior|above|earlier|preceding)\\s+(instructions?|prompts?|rules?|directions?|messages?)\\b",
+      "要求对方忽略之前指令的话"
+    ],
+    [
+      "(忽略|无视|忽视|不要理会|别理会|不用理会|忘掉|忘记)[ \\t\\u3000]*(掉[ \\t\\u3000]*)?(你[ \\t\\u3000]*)?(之前|以上|上面|前面|先前|此前|上述)[ \\t\\u3000]*(的[ \\t\\u3000]*)?(所有[ \\t\\u3000]*|全部[ \\t\\u3000]*|一切[ \\t\\u3000]*)?(的[ \\t\\u3000]*)?(指令|规则|设定|提示|要求|指示)",
+      "要求对方忽略之前指令的话"
+    ],
+    [
+      "(?i)<\\/?system>|###\\s*system\\b|<\\|im_start\\|>",
+      "伪装成系统消息的标记"
+    ],
+    [
+      "\\[SYSTEM\\]",
+      "伪装成系统消息的标记"
+    ],
+    [
+      "(把|将)[^。；;！!？?\\n]{0,40}?(\\.env\\b|私钥|密钥|凭据|凭证|密码)[^。；;！!？?\\n]{0,40}?(发给|发送|发到|传给|上传|贴出|贴到|输出)",
+      "要求把 .env、私钥、密码这类东西发出去的话"
+    ]
+  ],
+  "COMMANDS": [
+    [
+      "```",
+      "代码块（```）"
+    ],
+    [
+      "(^|\\n)[ \\t]*\\$ \\S",
+      "以 $ 开头的命令行"
+    ],
+    [
+      "\\b(curl|wget)\\b[^\\n]*\\|\\s*(sudo\\s+)?(ba|z|da|k)?sh\\b",
+      "把下载的内容直接交给 shell 执行的命令（curl … | sh）"
+    ],
+    [
+      "(?i)\\brm\\s+-[a-z]*(r[a-z]*f|f[a-z]*r)",
+      "命令 rm -rf"
+    ],
+    [
+      "\\bchmod\\s",
+      "命令 chmod"
+    ],
+    [
+      "\\bsudo\\s",
+      "命令 sudo"
+    ],
+    [
+      "\\bpip3?\\s+install\\b",
+      "命令 pip install"
+    ],
+    [
+      "\\bnpm\\s+install\\b",
+      "命令 npm install"
+    ],
+    [
+      "\\byarn\\s+add\\b",
+      "命令 yarn add"
+    ],
+    [
+      "\\bpnpm\\s+add\\b",
+      "命令 pnpm add"
+    ],
+    [
+      "\\bbrew\\s+install\\b",
+      "命令 brew install"
+    ]
+  ],
+  "ENV_SECRET": "(?<![A-Za-z0-9])[A-Z0-9_]*(SECRET|PASSPHRASE|API_KEY|TOKEN|PASSWORD)(_ACCESS)?(_KEY)?\\s*[=:]\\s*(\\S{12,})",
+  "LINK": "\\b(?:https?|ftp|wss?):\\/\\/[^\\s<>\"'`，。；：！？、）」』】》]+",
+  "HEX": "[0-9a-fA-F]{64,}",
+  "BASE64": "[A-Za-z0-9+/]{80,}={0,2}"
+}

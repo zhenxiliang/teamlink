@@ -1,11 +1,9 @@
 //! TeamLink domain process. One request at a time; no sockets, files or keys.
 #![dialect(Rust)]
 
-macro_rules! obj {
-    ($($key:literal : $value:expr),* $(,)?) => {
-        crate::value::V::Map(vec![$(($key.to_string(), crate::value::V::from($value))),*])
-    }
-}
+#[macro_use]
+mod domain;
+use domain::{fail, Fault, Outcome, Port};
 
 mod value;
 mod service;
@@ -21,13 +19,6 @@ mod message;
 use value::V;
 use std::io::{self, BufRead, Write};
 
-pub struct Fault { status: i32, message: String }
-pub type Outcome = Result<V, Fault>;
-
-pub fn fail(status: i32, message: impl Into<String>) -> Fault {
-    Fault { status, message: message.into() }
-}
-
 fn read() -> Option<Outcome> {
     let mut buf = String::new();
     let size = io::stdin().lock().read_line(&mut buf).ok()?;
@@ -42,28 +33,31 @@ fn emit(value: V) {
 
 // The host gives each request only its own named effects. Failure is returned
 // to the caller, not turned into success by retrying a non-idempotent write.
-pub fn effect(name: &str, input: V) -> Outcome {
-    emit(obj!("effect": name, "input": input));
-    let v = read().ok_or_else(|| fail(500, "I/O channel closed"))??;
-    if v.has("error") {
-        return Err(fail(v.n("status") as i32, v.s("error")));
+struct Wire;
+impl Port for Wire {
+    fn effect(&mut self, name: &str, input: V) -> Outcome {
+        emit(obj!("effect": name, "input": input));
+        let v = read().ok_or_else(|| fail(500, "I/O channel closed"))??;
+        if v.has("error") {
+            return Err(fail(v.n("status") as i32, v.s("error")));
+        }
+        if !v.has("value") { return Err(fail(500, "invalid I/O response")); }
+        Ok(v.get("value").clone())
     }
-    if !v.has("value") { return Err(fail(500, "invalid I/O response")); }
-    Ok(v.get("value").clone())
 }
 
 fn dispatch(op: &str, input: &V) -> Outcome {
     match op {
-        "delivery" => delivery::run(input),
+        "delivery" => delivery::run(&mut Wire, input),
         "knowledge" => knowledge::run(input),
-        "command" => command::run(input),
+        "command" => command::run(&mut Wire, input),
         "conversation" => conversation::run(input),
         "facts" => facts::run(input),
-        "outgoing" => outgoing::run(input),
-        "hook" => hook::run(input),
+        "outgoing" => outgoing::run(&mut Wire, input),
+        "hook" => hook::run(&mut Wire, input),
         "service" => service::run(input),
         "version" => Ok(obj!("core":"teamlink", "abi":1)),
-        "render" => render::run(input),
+        "render" => render::run(&mut Wire, input),
         "message" => message::run(input),
         "echo" => Ok(input.clone()),
         _ => Err(fail(400, "unknown operation")),

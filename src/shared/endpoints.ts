@@ -32,20 +32,17 @@ export type RequestOf<K extends Endpoint> = Operations[K][0];
 export type ResponseOf<K extends Endpoint> = Operations[K][1];
 export type DeliveryEndpoint = 'start' | 'activity' | 'stopCheck';
 
-export const ENDPOINTS = {
-  health: ['GET', '/healthz'],
-  join: ['POST', '/api/v2/join'],
-  whoami: ['GET', '/api/v2/whoami'],
-  repos: ['GET', '/api/v2/repos'],
-  start: ['POST', '/api/v2/sessions/start'],
-  activity: ['POST', '/api/v2/activity'],
-  stopCheck: ['POST', '/api/v2/sessions/stop-check'],
-  end: ['POST', '/api/v2/sessions/end'],
-  acks: ['POST', '/api/v2/acks'],
-  send: ['POST', '/api/v2/notices'],
-  takeAnswers: ['POST', '/api/v2/answers/take'],
-  notice: ['GET', '/api/v2/notice'],
-  pending: ['GET', '/api/v2/pending'],
-  thread: ['GET', '/api/v2/thread'],
-  inbox: ['GET', '/api/v2/inbox'],
-} as const satisfies Record<Endpoint, readonly ['GET' | 'POST', string]>;
+import routes from './contracts/routes.json' with { type: 'json' };
+
+function endpoints(data: Record<Endpoint, string[]>) {
+  const seen = new Set<string>();
+  for (const [key, pair] of Object.entries(data)) {
+    const [method, path] = pair;
+    if (pair.length !== 2 || !['GET','POST'].includes(method) || !/^\/[a-zA-Z0-9/-]+$/.test(path) || seen.has(pair.join(' '))) {
+      throw new Error(`接口登记有误：${key}`);
+    }
+    seen.add(pair.join(' '));
+  }
+  return data as Record<Endpoint, ['GET'|'POST', string]>;
+}
+export const ENDPOINTS = endpoints(routes);

@@ -1,0 +1,84 @@
+//! Disposable, bounded local history. This is not a delivery receipt.
+use crate::{fail,local::{self,Context},render,Outcome,V};
+
+const SEP:&str="\n\n---\n\n";
+const HEAD:&str="# teamlink 送到的队友消息（最新的在最前面）\n\nhook 送到的消息都在这里存一份（只在本机，不提交）。";
+pub const RECEIVED:&str=".team/received.md";
+const NOTICES:&str=".team/notices.json";
+
+fn same(ctx:&Context)->Outcome {
+    let owner=local::json(&ctx.tree.data("archive-owner.json"))?;
+    if !owner.nil()&&!ctx.owns(&owner){return Err(fail(409,"本机存档属于另一身份或仓库；请用原工作区查看。"));}
+    Ok(owner)
+}
+pub fn latest(ctx:&Context)->Outcome{
+    same(ctx)?;
+    let old=local::read(&ctx.tree.file(RECEIVED))?;
+    Ok(obj!("batches":old.str().split(SEP).skip(1).map(str::trim).filter(|s|!s.is_empty()).take(2).map(V::from).collect::<Vec<_>>()))
+}
+pub fn source(ctx:&Context,id:&str)->Outcome {
+    if same(ctx).is_ok(){
+        if let Ok(old)=local::json(&ctx.tree.file(NOTICES)) {
+            if let Some(m)=old.list().iter().find(|i|i.s("id")==id){return Ok(m.clone());}
+            if let Some(m)=old.list().iter().find(|i|i.s("type")=="answer"&&i.get("replyTo").s("id")==id){return Ok(m.clone());}
+        }
+    }
+    ctx.request("notice",obj!("repoId":&ctx.repo,"id":id),8000)
+}
+
+pub fn remember(ctx:&Context,batch:&V)->Outcome {
+    let text=if batch.has("messagesText"){batch.s("messagesText")}else{batch.s("text")}.trim();
+    if text.is_empty()||batch.a("ids").is_empty(){return Ok(V::Null);}
+    let tree=&ctx.tree;
+    let _=tree.exclude(&[".team/"]);
+    let path=tree.file(RECEIVED);
+    local::locked(&tree.file(".team/.received.lock"),350,||{
+        if same(ctx)?.nil(){local::save(&tree.data("archive-owner.json"),&ctx.owner())?;}
+        let cur=local::read(&path)?;
+        let mut next=format!("{HEAD}{SEP}### {} 送到 {} 条\n\n{text}",local::timestamp()?,batch.a("ids").len());
+        for prev in cur.str().split(SEP).skip(1).map(str::trim).filter(|s|!s.is_empty()).take(29){
+            if next.len()+prev.len()+SEP.len()+1>60*1024{break;}
+            next.push_str(SEP);
+            next.push_str(prev);
+        }
+        next.push('\n');
+        local::write(&path,&next)
+    })?;
+    if batch.a("items").is_empty(){return Ok(V::Null);}
+    let path=tree.file(NOTICES);
+    local::locked(&tree.file(".team/.notices.lock"),350,||{
+        let mut rows=local::json(&path)?.list().to_vec();
+        for item in batch.a("items"){
+            if item.s("id").is_empty()||!item.get("summary").is_text()||item.s("createdAt").is_empty(){continue;}
+            if let Some(pos)=rows.iter().position(|r|r.s("id")==item.s("id")){rows[pos]=item.clone();}
+            else {rows.insert(0,item.clone());}
+        }
+        rows.sort_by(|a,b|b.s("createdAt").cmp(a.s("createdAt")));
+        rows.truncate(500);
+        local::save(&path,&V::List(rows))
+    })
+}
+
+pub fn mark(ctx:&Context,body:&V,state:&str,reason:&str)->Outcome {
+    let question=body.s("replyTo");
+    if question.is_empty(){return Ok(V::Null);}
+    same(ctx)?;
+    let path=ctx.tree.file(RECEIVED);
+    let pattern=format!(" · {question}：");
+    local::locked(&ctx.tree.file(".team/.received.lock"),350,||{
+        let old=local::read(&path)?;
+        let mut lines=old.str().split('\n').collect::<Vec<_>>();
+        let Some(i)=lines.iter().position(|s|s.starts_with('[')&&s.contains("] 提问 · 来自 ")&&s.contains(&pattern))else{return Ok(V::Null);};
+        let mut end=i+1;
+        while end<lines.len()&&lines[end].starts_with("    "){end+=1;}
+        let ex=render::excerpt(body.s("summary"),40);
+        let queued=format!("    ✔ 已回答（暂存，待补发）：{ex}");
+        let note=match state{
+            "queued"=>queued.clone(),"sent"=>format!("    ✔ 已回答：{ex}"),
+            _=>format!("    ✘ 回答被退回（{}）：{ex}",render::excerpt(reason,60)),
+        };
+        let offset=lines[i+1..end].iter().position(|s|*s==queued);
+        if let Some(j)=offset{lines[i+1+j]=&note;}else{lines.insert(end,&note);}
+        local::write(&path,&lines.join("\n"))
+    })
+}

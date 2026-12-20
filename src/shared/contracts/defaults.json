@@ -1,0 +1,16 @@
+{
+  "allowDomains": [
+    "localhost",
+    "127.0.0.1",
+    "github.com",
+    "githubusercontent.com",
+    "gitlab.com",
+    "gitee.com",
+    "npmjs.org",
+    "npmjs.com",
+    "npmmirror.com",
+    "pypi.org",
+    "pythonhosted.org",
+    "nodejs.org"
+  ]
+}

@@ -7,20 +7,8 @@ import type { Basis, Claim } from '../shared/protocol.ts';
 export const WAIT_DEFAULT_S = 90;
 export const WAIT_MAX_S = 3600;
 
-export const USAGE_OF: Record<string, string> = {
-  notify: 'teamlink notify --to <成员名> --summary "<说明>" [--claim 文件#符号:变更类型]',
-  ask: 'teamlink ask <成员名> "<问题>" [--wait | --wait=秒数] [--anyway]',
-  fact: 'teamlink fact "<主题>" ["<事实>"] [--from <通知号>] [--basis 本人确认|查证过]',
-  facts: 'teamlink facts [关键词…]',
-  reply: 'teamlink reply <通知号> "<回答>" --basis 本人确认|查证过|推测',
-  setup: 'teamlink setup --server <服务器地址> --invite <邀请码> --name <名字> [--claude]',
-  join: 'teamlink join <服务器地址> --invite <邀请码> --name <名字>',
-  link: 'teamlink link [--repo-id <仓库 ID>] [--server <服务器地址>]',
-  install: 'teamlink install [codex|claude]',
-  inbox: 'teamlink inbox [--all]',
-  pending: 'teamlink pending [--to-me|--waiting] [--limit N] [--page N] [--json]',
-  thread: 'teamlink thread <通知号> [--json]',
-};
+import usage from '../shared/contracts/usage.json' with { type: 'json' };
+export const USAGE_OF: Record<string,string> = usage;
 
 /**
  * parseArgs 是严格模式：参数名写错时报中文，其余的错（比如 --summary 的值以 - 开头）照原文报，原文里写了正确的写法；

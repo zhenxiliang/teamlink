@@ -1,0 +1,116 @@
+//! Hook durability. Confirmation files are immutable until a complete
+//! acknowledgement. Retry notes are claimed by PID until stdout drains.
+use crate::{client,local::{self,Context,Tree,Text},platform::{call,now},Outcome,V};
+
+pub fn marker(tree:&Tree,tool:&str,id:&str)->Text {
+    let mut safe=String::new();
+    for c in id.chars(){
+        if safe.len()>=100{break;}
+        if c.is_ascii_alphanumeric()||c=='-'||c=='_' {safe.push(c);}
+        else{safe.push('_');if c as u32>65535 && safe.len()<100 {safe.push('_');}}
+    }
+    if safe!=id{safe.push('-');safe.push_str(&local::sha(id)?[..8]);}
+    Ok(tree.data(&format!("sessions/{tool}-{safe}/stop.json")))
+}
+
+pub fn touch(tree:&Tree,tool:&str,id:&str,end:bool)->Outcome {
+    let file=tree.data("last-session.json");
+    let same=|x:&V|x.s("tool")==tool&&x.s("sessionId")==id;
+    local::locked(&format!("{file}.lock"),240,||{
+        let mut rows=client::sessions(tree);
+        if !end&&rows.first().map(|x|same(x)&&now().saturating_sub(local::millis(x.s("at")))<60000).unwrap_or(false){
+            return Ok(V::Null);
+        }
+        rows.retain(|r|!same(r));
+        if !end{rows.insert(0,obj!("tool":tool,"sessionId":id,"at":local::timestamp()?));}
+        rows.truncate(8);
+        if rows.is_empty(){local::remove(&file)}else{local::save(&file,&obj!("sessions":rows))}
+    })
+}
+
+pub struct Ledger {
+    prefix:String,
+    taken:Vec<(String,String)>,
+    loose:Vec<V>,
+}
+impl Ledger {
+    pub fn new(ctx:&Context)->Result<Self,crate::Fault>{
+        let hash=local::sha(&ctx.owner().encode())?;
+        Ok(Self{prefix:format!("-tl{}-",&hash[..24]),taken:Vec::new(),loose:Vec::new()})
+    }
+    fn mine(&self,file:&str)->bool {
+        let Some((_,tag))=file.split_once("-tl")else{return true;};
+        if tag.len()<25||!tag.as_bytes()[..24].iter().all(|b|b.is_ascii_hexdigit()){return true;}
+        file.contains(&self.prefix)
+    }
+    fn base(&self)->Text{Ok(format!("{}{}{}",now(),self.prefix,local::uuid()?))}
+    pub fn acknowledged(&self,tree:&Tree)->Outcome{
+        let dir=tree.data("acks");
+        let mut ids=Vec::new();
+        let mut paths=Vec::new();
+        for row in local::list(&dir)?.list(){
+            let name=row.str();
+            if !name.ends_with(".json")||!self.mine(name){continue;}
+            let path=format!("{dir}/{name}");
+            let old=name.split('-').next().and_then(|s|s.parse::<i64>().ok()).unwrap_or(now());
+            if now().saturating_sub(old)>30*86400000{let _=local::remove(&path);continue;}
+            let data=local::json(&path).unwrap_or(V::Null);
+            if !data.is_list()||data.list().iter().any(|x|x.str().is_empty()||x.str().len()>64){continue;}
+            if data.list().len()>200{
+                self.persist(tree,data.list())?;
+                local::remove(&path)?;
+                continue;
+            }
+            if ids.len()+data.list().len()>200{break;}
+            ids.extend(data.list().iter().cloned());
+            paths.push(V::from(path));
+        }
+        Ok(obj!("ids":ids,"files":paths))
+    }
+    pub fn persist(&self,tree:&Tree,ids:&[V])->Outcome{
+        let base=self.base()?;
+        for (i,batch) in ids.chunks(200).enumerate(){
+            local::save(&tree.data(&format!("acks/{base}-{i:03}.json")),&V::List(batch.to_vec()))?;
+        }
+        Ok(V::Null)
+    }
+    pub fn store(&mut self,tree:&Tree,notes:&[V])->Outcome{
+        if notes.is_empty(){return Ok(V::Null);}
+        let path=tree.data(&format!("results/{}.json",self.base()?));
+        if local::save(&path,&V::List(notes.to_vec())).is_err(){self.loose.extend_from_slice(notes);}
+        Ok(V::Null)
+    }
+    pub fn collect(&mut self,tree:&Tree)->Outcome{
+        let dir=tree.data("results");
+        let mut notes=self.loose.clone();
+        let names=local::list(&dir)?;
+        if names.list().is_empty(){return Ok(V::List(notes));}
+        let suffix=format!(".taking-{}-{}",std::process::id(),local::uuid()?.replace('-',""));
+        for entry in names.list(){
+            let name=entry.str();
+            if !self.mine(name){continue;}
+            let base=if let Some((file,who))=name.split_once(".taking-"){
+                let Some(pid)=who.split('-').next().and_then(|s|s.parse::<i64>().ok()) else {continue;};
+                if call("alive",obj!("pid":pid))?.yes(){continue;}
+                file
+            }else{name};
+            if !base.ends_with(".json"){continue;}
+            let original=format!("{dir}/{base}");
+            let temp=format!("{original}{suffix}");
+            if call("move",obj!("path":format!("{dir}/{name}"),"dest":&temp)).is_err(){continue;}
+            self.taken.push((original,temp.clone()));
+            if let Ok(rows)=local::json(&temp){
+                for n in rows.list(){
+                    if matches!(n.s("kind"),"offline"|"rejected") && n.get("text").is_text(){notes.push(n.clone());}
+                }
+            }
+        }
+        Ok(V::List(notes))
+    }
+    pub fn settle(&mut self,commit:bool){
+        for (orig,file) in &self.taken{
+            if commit{let _=local::remove(file);}else{let _=call("move",obj!("path":file,"dest":orig));}
+        }
+        self.taken.clear();
+    }
+}

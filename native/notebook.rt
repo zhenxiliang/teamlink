@@ -1,0 +1,148 @@
+//! Team facts stay versionable Markdown, not a private database.
+use std::collections::{HashMap,HashSet};
+use crate::{archive,assets,fail,facts,knowledge,local::{self,Context,Tree},platform::call,render,review,value,Outcome,V};
+
+pub const DIR:&str="docs/team-facts";
+
+fn parse(file:&str,raw:&str)->V{
+    let text=raw.replace("\r\n","\n").replace('\r',"\n");
+    let rows=text.trim_end().lines().collect::<Vec<_>>();
+    let mut end=rows.len();
+    let mut history=Vec::new();
+    let mut fact=obj!("file":file);
+    while end>0{
+        let Some((key,val))=rows[end-1].strip_prefix("- ").and_then(|s|s.split_once('：'))else{break;};
+        match key{
+            "依据"=>fact.set("basis",val.trim()),"来源"=>fact.set("source",val.trim()),
+            "记录"=>fact.set("recorded",val.trim()),"以前"=>history.push(V::from(val.trim())),
+            _=>break,
+        }
+        end-=1;
+    }
+    history.reverse();
+    let first=rows[..end].iter().position(|s|!s.trim().is_empty()).unwrap_or(end);
+    let title=rows.get(first).and_then(|s|s.strip_prefix("# ")).unwrap_or("").trim();
+    let (title,start)=if title.is_empty(){
+        let name=file.rsplit('/').next().unwrap_or(file);
+        (name.strip_suffix(".md").unwrap_or(name),0)
+    }else{(title,first+1)};
+    fact.set("title",title);
+    fact.set("history",history);
+    fact.set("body",rows[start..end].join("\n").trim());
+    fact
+}
+fn markdown(x:&V)->String{
+    let mut text=format!("# {}\n\n{}\n\n- 依据：{}\n- 来源：{}\n- 记录：{}\n",x.s("title"),x.s("body"),x.s("basis"),x.s("source"),x.s("recorded"));
+    for h in x.a("history"){text.push_str(&format!("- 以前：{}\n",h.str()));}
+    text
+}
+fn line(f:&V)->String{
+    let who=f.s("source").split('，').next().unwrap_or("");
+    let date=f.s("recorded").split('，').nth(1).unwrap_or("");
+    let meta=[f.s("basis"),who,date].into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut text=format!("- {}：{}",render::flat(f.s("title")),render::excerpt(f.s("body"),80));
+    if !meta.is_empty(){text.push_str(&format!("（{}）",render::flat(&meta)));}
+    text
+}
+pub fn record(ctx:&Context,mut x:V)->Outcome{
+    let src=if x.s("from").is_empty(){V::Null}else{archive::source(ctx,x.s("from"))?};
+    x.set("action","prepare");
+    x.set("from",src);
+    x.set("recorder",ctx.id.get("name"));
+    x.set("date",local::timestamp()?.chars().take(10).collect::<String>());
+    let plan=facts::run(&x)?;
+    let stem=plan.s("stem");
+    if stem.is_empty()||stem.starts_with('.')||stem.contains('/')||stem.contains('\\'){return Err(fail(400,"无效的事实文件名"));}
+    let mut fact=plan.get("fact").clone();
+    review::fact(fact.s("title"),fact.s("body"))?;
+    let file=format!("{DIR}/{stem}.md");
+    let path=ctx.tree.file(&file);
+    local::locked(&format!("{path}.lock"),500,||{
+        let prev=local::read(&path)?;
+        let mut action="created";
+        if !prev.nil(){
+            let old=parse(&file,prev.str());
+            let history=facts::run(&obj!("action":"revise","old":&old,"fact":&fact))?;
+            if history.nil(){
+                return Ok(obj!("file":&file,"action":"unchanged","basis":old.get("basis"),"source":old.get("source")));
+            }
+            fact.set("history",history);
+            action="updated";
+        }
+        let intro=ctx.tree.file(&format!("{DIR}/README.md"));
+        if local::read(&intro)?.nil(){
+            if let Err(e)=call("write",obj!("path":&intro,"text":assets::FACTS_INTRO,"mode":420,"new":true)){
+                if local::read(&intro)?.nil(){return Err(e);}
+            }
+        }
+        call("write",obj!("path":&path,"text":markdown(&fact),"mode":420))?;
+        Ok(obj!("file":&file,"action":action,"basis":fact.get("basis"),"source":fact.get("source")))
+    })
+}
+
+pub struct Vocabulary {words:HashMap<String,usize>,stop:V}
+impl Vocabulary {
+    pub fn new()->Self {Self{words:HashMap::new(),stop:value::external(assets::STOPWORDS).unwrap_or(V::Null)}}
+    pub fn encode(&mut self,s:&str)->Outcome {
+        let lower=s.to_lowercase();
+        let found=call("matches",obj!("pattern":r"[a-z0-9_]{2,}|\p{Script=Han}+","text":lower))?;
+        let mut seen=HashSet::new();
+        let mut features=Vec::new();
+        let mut add=|gram:&str,stop:&str|{
+            if self.stop.a(stop).iter().any(|w|w.str()==gram){return;}
+            let n=self.words.len();
+            let id=*self.words.entry(gram.to_string()).or_insert(n);
+            if seen.insert(id){features.push(V::from(id));}
+        };
+        for token in found.a("values"){
+            let word=token.str();
+            if word.is_ascii(){add(word,"WORD_STOP");}
+            else{
+                let chars=word.chars().collect::<Vec<_>>();
+                if chars.len()==1{add(word,"FILLER");}
+                for pair in chars.windows(2){add(&pair.iter().collect::<String>(),"FILLER");}
+            }
+        }
+        Ok(V::List(features))
+    }
+}
+
+pub fn search(tree:&Tree,terms:&V,ask:bool)->Outcome {
+    let mut all=Vec::new();
+    for filename in local::list(&tree.file(DIR))?.list(){
+        let name=filename.str();
+        if !name.ends_with(".md")||name=="README.md"{continue;}
+        let file=format!("{DIR}/{name}");
+        let raw=local::read(&tree.file(&file))?;
+        if !raw.nil(){all.push(parse(&file,raw.str()));}
+    }
+    all.sort_by(|a,b|a.s("title").cmp(b.s("title")));
+    let query=terms.list().iter().map(|s|s.str().trim().to_lowercase()).filter(|s|!s.is_empty()).collect::<Vec<_>>();
+    let mut hits=Vec::new();
+    if !ask {
+        for f in &all{
+            let hay=format!("{}\n{}",f.s("title"),f.s("body")).to_lowercase();
+            if query.iter().all(|w|hay.contains(w.as_str())){hits.push(f);}
+        }
+    }
+    let exact=!hits.is_empty();
+    if !exact&&!all.is_empty(){
+        let mut vocab=Vocabulary::new();
+        let question=if ask{vocab.encode(terms.str())?}else{vocab.encode(&query.join(" "))?};
+        let mut docs=Vec::new();
+        for f in &all{
+            let mut doc=obj!("title":vocab.encode(f.s("title"))?);
+            if !ask {doc.set("all",vocab.encode(&format!("{} {}",f.s("title"),f.s("body")))?);}
+            docs.push(doc);
+        }
+        let ranked=knowledge::run(&obj!("action":if ask{"related"}else{"search"},"question":question,"docs":docs))?;
+        for index in ranked.list(){
+            if let Some(f)=all.get(index.int() as usize){hits.push(f);}
+        }
+    }
+    if ask {
+        Ok(V::List(hits.iter().map(|f|obj!("line":line(f),"file":f.get("file"))).collect()))
+    }else{
+        Ok(obj!("lines":hits.iter().map(|f|V::from(line(f))).collect::<Vec<_>>(),"exact":exact))
+    }
+}

@@ -7,7 +7,7 @@ seed AS (
     SELECT 1 FROM recipients WHERE notice_id=s.id AND member_id=p.me
   )
 ),
-root AS (
+root AS MATERIALIZED (
   SELECT n.*, m.name AS sender FROM input p JOIN seed s
   JOIN notices n ON n.id=CASE WHEN s.type='answer' THEN s.reply_to ELSE s.id END
     AND n.repo_id=p.repo
@@ -19,7 +19,7 @@ root AS (
 replies AS (
   SELECT a.rowid AS seq,a.id,a.summary,a.via,a.basis,a.created_at,m.name AS sender,
          COUNT(*) OVER () AS total
-  FROM root n JOIN input p JOIN notices a ON a.reply_to=n.id AND a.type='answer' AND a.repo_id=p.repo
+  FROM root n CROSS JOIN input p CROSS JOIN notices a ON a.reply_to=n.id AND a.type='answer' AND a.repo_id=p.repo
   LEFT JOIN members m ON m.id=a.sender_member_id
   WHERE n.type='question' AND (n.sender_member_id=p.me OR a.sender_member_id=p.me)
   ORDER BY a.rowid DESC LIMIT 20

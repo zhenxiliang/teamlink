@@ -1,0 +1,116 @@
+//! Setup is explicit. Merely reading a cloned repository cannot enroll a
+//! device, replace its identity or install a hook.
+use crate::{args,check,fail,http,local::{self,Tree},platform::{call,line},Outcome,V};
+
+fn git_key(s:&str)->String {
+    let path=s.trim().trim_end_matches('/');
+    let path=path.strip_suffix(".git").unwrap_or(path);
+    if let Some(f)=path.strip_prefix("file://"){return f.to_string();}
+    if let Some((_,host_path))=path.split_once("://") {
+        if let Some((host,tail))=host_path.split_once('/') {
+            let h=host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
+            return format!("{}/{}",h.to_lowercase(),tail);
+        }
+    } else if let Some((host,tail))=path.split_once(':'){
+        if !host.contains('/') && !tail.starts_with('/') {
+            let h=host.rsplit('@').next().unwrap_or(host);
+            return format!("{}/{}",h.to_lowercase(),tail);
+        }
+    }
+    path.to_string()
+}
+
+fn enroll(server:&str,opts:&V,cmd:&str)->Outcome {
+    let path=format!("{}/identities.json",local::home()?);
+    local::locked(&format!("{path}.lock"),500,||{
+        let mut ids=local::identities()?;
+        let cur=ids.get(server);
+        if cur.is_map(){
+            match http::request(server,cur,"whoami",V::Null,8000){
+                Ok(who)=>{
+                    let name=who.get("member").s("name");
+                    if !opts.s("name").is_empty()&&opts.s("name")!=name{
+                        return Err(fail(409,format!("本机已以 {name} 加入，不会替换现有身份。另一成员请使用独立的 TEAMLINK_HOME。")));
+                    }
+                    let mut id=cur.clone();
+                    if name!=id.s("name") {
+                        id.set("name",name);
+                        ids.set(server,&id);
+                        local::save(&path,&ids)?;
+                    }
+                    line(&format!("身份已验证：{name}。"))?;
+                    return Ok(id);
+                }
+                Err(e) if e.status==401 && e.message.starts_with("这台设备没有登记，或者已经被管理员吊销") && !opts.s("invite").is_empty()=>{}
+                Err(e)=>return Err(e),
+            }
+        }
+        let name=opts.s("name");
+        if opts.s("invite").is_empty()||name.is_empty(){return Err(args::bad(cmd));}
+        check::name(name)?;
+        let keys=call("keys",V::Null)?;
+        let device=if opts.has("device"){opts.get("device").clone()}else{call("hostname",V::Null)?};
+        let data=obj!("invite":opts.get("invite"),"name":name,"publicKey":keys.get("publicKey"),"deviceName":device);
+        let res=http::request(server,&V::Null,"join",data,15000)?;
+        let id=obj!("server":server,"memberId":res.get("memberId"),"deviceId":res.get("deviceId"),"name":name,"privateKey":keys.get("privateKey"));
+        ids.set(server,&id);
+        local::save(&path,&ids)?;
+        line(&format!("已以 {name} 的身份加入 {server}。私钥只保存在本机。"))?;
+        Ok(id)
+    })
+}
+
+fn link(tree:&Tree,server:&str,id:&V,want:&str)->Outcome {
+    let path=tree.file(".teamlink.json");
+    let cur=local::json(&path)?;
+    let mut repo=want.to_string();
+    if repo.is_empty() {
+        let rows=http::request(server,id,"repos",V::Null,8000)?;
+        if rows.list().is_empty(){return Err(fail(400,"服务器还没有登记仓库，请管理员先运行 teamlink server add-repo。"));}
+        let origin=local::git(&tree.root,&["remote","get-url","origin"])?;
+        let key=git_key(origin.str());
+        if let Some(m)=rows.list().iter().find(|r|!key.is_empty()&&git_key(r.s("url"))==key){repo=m.s("id").to_string();}
+        else if rows.list().len()==1{repo=rows.at(0).s("id").to_string();}
+        else {
+            let ids=rows.list().iter().map(|x|x.s("id")).collect::<Vec<_>>().join("、");
+            return Err(fail(400,format!("origin 没有唯一匹配，请用 --repo-id 从这里指定：{ids}")));
+        }
+    }
+    if repo.is_empty(){return Err(fail(400,"没有可用的仓库 ID"));}
+    if cur.s("server")!=server||cur.s("repoId")!=repo{
+        let mut cfg=if cur.is_map(){cur}else if local::read(&path)?.nil(){obj!()}else{return Err(fail(400,".teamlink.json 不是对象，未覆盖"));};
+        cfg.set("server",server);
+        cfg.set("repoId",&repo);
+        local::pretty(&path,&cfg)?;
+    }
+    line(&format!("已关联仓库 {repo}（.teamlink.json，团队共用）。"))
+}
+
+pub fn run(cmd:&str,rest:&[String])->Outcome {
+    let opts=match cmd {
+        "join"=>args::parse(cmd,rest,&[],&["invite","name","device","email","handle"],&[],1)?,
+        "link"=>args::parse(cmd,rest,&[],&["server","repo-id"],&[],0)?,
+        "setup"=>args::parse(cmd,rest,&["codex","claude","no-hooks"],&["server","invite","name","device","repo-id","email","handle"],&[],0)?,
+        _=>return Err(args::bad(cmd)),
+    };
+    let ids=local::identities()?;
+    let server=match cmd {
+        "join"=>opts.get("pos").at(0).str(),
+        "link" if !opts.has("server") && ids.pairs().len()==1=>ids.pairs()[0].0.as_str(),
+        _=>opts.s("server"),
+    }.trim_end_matches('/');
+    if server.is_empty(){
+        if cmd=="link"&&ids.pairs().len()>1{return Err(fail(400,"本机加入了多个服务器，请加 --server 指定。"));}
+        return Err(args::bad(cmd));
+    }
+    let id=if cmd=="link"{ids.get(server).clone()}else{enroll(server,&opts,cmd)?};
+    if id.nil(){return Err(fail(401,"本机尚未加入该服务器，请先运行 teamlink join。"));}
+    if cmd=="join"{return line("下一步：在团队仓库目录运行 teamlink link。");}
+    let tree=match Tree::find("") {
+        Err(_) if cmd=="setup"=>return line("当前目录不是 Git 仓库。进入仓库后，用同一地址再运行 teamlink setup --server <地址>。"),
+        other=>other?,
+    };
+    link(&tree,server,&id,opts.s("repo-id"))?;
+    if cmd=="setup"&&!opts.b("no-hooks"){crate::install::install(&tree,&opts,true)?;}
+    Ok(V::Null)
+}

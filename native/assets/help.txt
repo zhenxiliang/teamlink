@@ -1,0 +1,31 @@
+TeamLink · 让团队里的 AI 问到人、等到答复、留下依据
+
+先看自己要处理什么
+  teamlink pending --to-me           哪些问题在等我答？
+  teamlink pending --waiting         我还在等谁？
+  teamlink thread <通知号>           原话、送达和最新更正（只读）
+  teamlink inbox [--all]             查看收件箱，不会替你确认送达
+  teamlink status                    看身份、连接、待办和积压
+  teamlink sync                      网络恢复后，按原顺序补发
+
+先查再问
+  teamlink facts [关键词…]           在 docs/team-facts/ 里找已有结论
+  teamlink ask 小林 "退款期限是几天？" --track
+  teamlink reply <通知号> "七天" --basis 查证过 --track
+  teamlink fact "退款期限" --from <回答号或自己问过的提问号>
+
+告诉需要的人
+  teamlink notify --to 小林 --summary "新增订单状态字段" --track
+  可以重复写 --to。代码变更可带 --claim 文件#符号:added
+  --track 显示追踪命令；ask 加 --wait=90 可等回答，--anyway 可跳过查重。
+  回答依据选 本人确认 / 查证过 / 推测。推测不能记入团队事实。
+
+接入或维护
+  teamlink setup --server <地址> --invite <邀请码> --name <名字> [--no-hooks]
+  teamlink join <地址> --invite <邀请码> --name <名字>
+  teamlink link [--server <地址>] [--repo-id <仓库号>]
+  teamlink install [codex|claude]    给当前工作区安装事件和协作说明
+  teamlink server --help             管理本地团队服务
+
+pending、thread 和 status 支持 --json。pending 支持 --page 和 --limit（1 到 50）。
+自动收发需先安装并信任事件。送达不是已读，已读也不等于已回答。

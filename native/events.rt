@@ -1,0 +1,169 @@
+//! No hook may block the host on an infrastructure error. On failed output
+//! neither the stop marker nor the acknowledgement is committed.
+use std::io::{self,Read};
+use crate::{archive,args,fail,hook,ledger::{self,Ledger},local::{self,Context,Tree},
+    platform::{call,emit,mono},queue,value,Outcome,Port,V};
+
+struct Event {
+    ctx:Context,
+    ledger:Ledger,
+    tool:String,
+    session:String,
+    marker:String,
+    deadline:i64,
+    down:bool,
+    batch:V,
+}
+
+impl Event {
+    fn post(&mut self,operation:&str)->Outcome{
+        if self.down{return Ok(V::Null);}
+        let tree=&self.ctx.tree;
+        let pending=self.ledger.acknowledged(tree).unwrap_or(V::Null);
+        if operation=="acks"&&pending.a("ids").is_empty(){return Ok(V::Null);}
+        let mut data=obj!("acks":pending.a("ids").to_vec());
+        if operation!="acks"{
+            data.set("tool",&self.tool);
+            data.set("sessionId",&self.session);
+            if operation!="end"{data.set("repoId",&self.ctx.repo);}
+        }
+        let mut ms=self.deadline-mono()-100;
+        if queue::backoff(&self.ctx)||operation=="acks"{ms=ms.min(1500);}
+        if ms<50{return Ok(V::Null);}
+        match self.ctx.request(operation,data,ms){
+            Ok(reply)=>{
+                for file in pending.a("files"){let _=local::remove(file.str());}
+                let _=local::remove(&tree.data("backoff.json"));
+                Ok(reply)
+            }
+            Err(e)=>{
+                if e.status==0{
+                    self.down=true;
+                    let _=queue::delay(&self.ctx,&e.message);
+                }else{log(operation,e.status);}
+                Ok(V::Null)
+            }
+        }
+    }
+    fn flush(&mut self)->Outcome {
+        if self.down{return Ok(V::Null);}
+        match queue::flush(&self.ctx,(self.deadline-100).min(mono()+1500)){
+            Err(e)=>{if e.status!=423{log("sync",e.status);}}
+            Ok(r)=>{
+                let _=self.ledger.store(&self.ctx.tree,r.a("notes"));
+                if r.b("offline"){
+                    self.down=true;
+                    let _=queue::delay(&self.ctx,r.s("hold"));
+                }else if !r.s("hold").is_empty(){log("sync",r.n("status") as i32);}
+            }
+        }
+        Ok(V::Null)
+    }
+
+    fn finish(&mut self,plan:&V)->Outcome{
+        if plan.b("retain"){self.ledger.settle(false);return Ok(V::Null);}
+        let batch=&self.batch;
+        let output=plan.s("output");
+        if batch.b("hasMessages")&&output.is_empty(){return Err(fail(500,"缺少待输出的消息"));}
+        if !output.is_empty(){emit(output)?;}
+        self.ledger.settle(true);
+        let tree=&self.ctx.tree;
+        if plan.b("block"){let _=local::save(&self.marker,&obj!("at":local::timestamp()?));}
+        if batch.b("hasMessages")&&!batch.a("ids").is_empty(){
+            if self.ledger.persist(tree,batch.a("ids")).is_err(){
+                for chunk in batch.a("ids").chunks(200){
+                    let ms=(self.deadline-mono()-50).min(1500);
+                    if ms<50||self.ctx.request("acks",obj!("acks":chunk.to_vec()),ms).is_err(){break;}
+                }
+            }
+            if let Err(e)=archive::remember(&self.ctx,batch){log("archive",e.status);}
+        }
+        if batch.get("members").is_list(){
+            let path=tree.data("members.json");
+            let old=local::json(&path).unwrap_or(V::Null);
+            if old.s("server")!=self.ctx.server||old.get("members").encode()!=batch.get("members").encode(){
+                let _=local::save(&path,&obj!("server":&self.ctx.server,"members":batch.get("members"),"at":local::timestamp()?));
+            }
+        }
+        Ok(V::Null)
+    }
+}
+impl Port for Event {
+    fn effect(&mut self,name:&str,arg:V)->Outcome{
+        match name{
+            "touch"=>{
+                if arg.yes(){let _=local::remove(&self.marker);}
+                let _=ledger::touch(&self.ctx.tree,&self.tool,&self.session,false);
+                Ok(V::Null)
+            }
+            "flush"=>self.flush(),
+            "notes"=>Ok(self.ledger.collect(&self.ctx.tree).unwrap_or(V::List(Vec::new()))),
+            "blocked"=>Ok(V::from(!local::read(&self.marker)?.nil())),
+            "end"=>{
+                let _=local::remove(&self.marker);
+                let _=ledger::touch(&self.ctx.tree,&self.tool,&self.session,true);
+                self.post("end")
+            }
+            "acks"=>self.post("acks"),
+            "deliver"=>{
+                let reply=self.post(arg.str())?;
+                self.batch=reply.clone();
+                Ok(reply)
+            }
+            _=>Err(fail(500,"不支持的 hook 操作")),
+        }
+    }
+}
+fn input()->Outcome {
+    if call("stdinTTY",V::Null)?.yes(){return Ok(V::Null);}
+    let mut bytes=Vec::new();
+    let mut buffer=[0u8;16384];
+    let mut reader=io::stdin().lock();
+    loop {
+        let n=reader.read(&mut buffer).map_err(|_|fail(400,"读取事件失败"))?;
+        if n==0{break;}
+        if bytes.len()+n>8*1024*1024{return Err(fail(413,"事件过大"));}
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    let raw=String::from_utf8(bytes).map_err(|_|fail(400,"事件编码错误"))?;
+    value::external(&raw).ok_or_else(||fail(400,"事件格式错误"))
+}
+
+fn dispatch(rest:&[String])->Outcome{
+    let start=mono();
+    let opts=args::parse("hook",rest,&[],&["tool"],&[],1)?;
+    let event=opts.get("pos").at(0).str();
+    let tool=if opts.has("tool"){opts.s("tool")}else{"claude"};
+    if !matches!(tool,"codex"|"claude")||!matches!(event,"session-start"|"prompt"|"post-tool"|"stop"|"session-end"){return Ok(V::Null);}
+    let data=input()?;
+    let session=data.s("session_id");
+    if session.is_empty()||session.chars().count()>256{return Err(fail(400,"缺少有效的 session_id"));}
+    let Ok(tree)=Tree::find(data.s("cwd")) else{return Ok(V::Null);};
+    if local::read(&tree.file(".teamlink.json"))?.nil(){return Ok(V::Null);}
+    let ctx=Context::open(tree)?;
+    let _=local::save(&ctx.tree.data(&format!("last-hook-{tool}.json")),&obj!("event":event,"at":local::timestamp()?));
+    let ledger=Ledger::new(&ctx)?;
+    let marker=ledger::marker(&ctx.tree,tool,session)?;
+    let request=obj!("action":"event","event":event,"active":data.b("stop_hook_active"),"backoff":queue::backoff(&ctx));
+    let mut state=Event{ctx,ledger,tool:tool.to_string(),session:session.to_string(),marker,
+        deadline:start+if event=="session-end"{2000}else{3500},down:false,batch:V::Null};
+    let result=hook::run(&mut state,&request).and_then(|plan|state.finish(&plan));
+    if result.is_err(){state.ledger.settle(false);}
+    result
+}
+fn log(what:&str,status:i32) {
+    // Never log the hook payload, command body, invite or device key.
+    if let (Ok(home),Ok(stamp))=(local::home(),local::timestamp()){
+        let file=format!("{home}/hook-errors.log");
+        let _=local::locked(&format!("{file}.lock"),0,||{
+            let old=local::read(&file)?;
+            let keep=if old.str().len()<1024*1024{old.str()}else{""};
+            local::write(&file,&format!("{keep}{stamp} {what} status={status}\n"))
+        });
+    }
+}
+
+pub fn run(rest:&[String])->Outcome {
+    if let Err(e)=dispatch(rest){log("hook",e.status);}
+    Ok(V::Null)
+}

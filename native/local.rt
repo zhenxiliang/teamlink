@@ -1,0 +1,134 @@
+//! Locating and editing the same worktree-scoped files as the protocol-2 client.
+use crate::{fail, platform::{call,mono,now}, value, Fault, Outcome, V};
+
+pub type Text = Result<String,Fault>;
+
+pub fn env(name:&str) -> String { std::env::var(name).unwrap_or_default() }
+pub fn uuid() -> Text { Ok(call("uuid",V::Null)?.str().to_string()) }
+pub fn iso(ms:i64) -> Text { Ok(call("iso",obj!("ms":ms))?.str().to_string()) }
+pub fn millis(s:&str) -> i64 { call("millis",obj!("text":s)).map(|v|v.int()).unwrap_or(0) }
+pub fn sleep(ms:i64) -> Outcome { call("sleep",obj!("ms":ms)) }
+pub fn absolute(path:&str) -> Text { Ok(call("absolute",obj!("path":path))?.str().to_string()) }
+pub fn sha(text:&str) -> Text { Ok(call("sha",obj!("text":text))?.str().to_string()) }
+pub fn list(path:&str) -> Outcome { call("list",obj!("path":path)) }
+pub fn read(path:&str) -> Outcome { call("read",obj!("path":path)) }
+pub fn remove(path:&str) -> Outcome { call("remove",obj!("path":path)) }
+pub fn json(path:&str) -> Outcome {
+    let data=read(path)?;
+    if data.nil() {return Ok(V::Null);}
+    value::external(data.str()).ok_or_else(||fail(400,format!("JSON 格式有误，保留原件：{path}")))
+}
+pub fn write(path:&str, text:&str) -> Outcome {
+    call("write",obj!("path":path,"text":text))
+}
+pub fn save(path:&str, object:&V) -> Outcome {
+    write(path,&format!("{}\n",object.encode()))
+}
+// Preserve key order and exact number lexemes, including other tools' options.
+pub fn pretty_text(object:&V)->String{
+    fn format_value(v:&V,n:usize)->String{
+        if v.pairs().is_empty()&&v.list().is_empty(){return v.encode();}
+        let pad="  ".repeat(n);
+        let mut lines=Vec::new();
+        for (key,item) in v.pairs(){
+            lines.push(format!("{pad}  {}: {}",V::from(key).encode(),format_value(item,n+1)));
+        }
+        for item in v.list(){lines.push(format!("{pad}  {}",format_value(item,n+1)));}
+        let (open,close)=if v.is_list(){("[","]")}else{("{","}")};
+        format!("{}\n{}\n{}{}",open,lines.join(",\n"),pad,close)
+    }
+    format!("{}\n",format_value(object,0))
+}
+pub fn pretty(path:&str,object:&V)->Outcome{write(path,&pretty_text(object))}
+
+pub fn locked<F:FnOnce()->Outcome>(path:&str, wait:i64, task:F) -> Outcome {
+    let end=mono()+wait;
+    loop {
+        let token=call("acquire",obj!("path":path,"stale":if wait==0 {10000} else {5000}))?;
+        if !token.nil() {
+            let result=task();
+            let freed=call("release",obj!("path":path,"token":token));
+            return match result {Err(e)=>Err(e),Ok(x)=>{freed?;Ok(x)}};
+        }
+        if mono()>=end {return Err(fail(423,"本地文件锁正在使用，未覆盖其他进程的写入"));}
+        sleep(10)?;
+    }
+}
+pub fn home() -> Text {
+    let custom=env("TEAMLINK_HOME");
+    if !custom.is_empty(){return absolute(&custom);}
+    let base=env("HOME");
+    if base.is_empty(){return Err(fail(400,"请设置 HOME 或 TEAMLINK_HOME"));}
+    absolute(&format!("{base}/.teamlink"))
+}
+pub fn identities() -> Outcome {
+    let path=format!("{}/identities.json",home()?);
+    let ids=json(&path)?;
+    if ids.is_map(){return Ok(ids);}
+    if read(&path)?.nil(){return Ok(obj!());}
+    Err(fail(400,"身份文件格式有误，未覆盖原件"))
+}
+pub fn git(cwd:&str,args:&[&str])->Outcome {
+    let values=args.iter().map(|s|V::from(*s)).collect::<Vec<_>>();
+    call("git",obj!("cwd":cwd,"args":values))
+}
+
+#[derive(Clone)]
+pub struct Tree {pub root:String,pub state:String,pub common:String}
+
+impl Tree {
+    pub fn find(cwd:&str)->Result<Self,Fault> {
+        let x=git(cwd,&["rev-parse","--path-format=absolute","--show-toplevel","--absolute-git-dir","--git-common-dir"])?;
+        let paths=x.str().split('\n').collect::<Vec<_>>();
+        if paths.len()!=3 || paths.iter().any(|p|!p.starts_with('/')) {return Err(fail(400,"当前目录不在可用的 Git 仓库里"));}
+        Ok(Self{root:absolute(paths[0])?,state:format!("{}/teamlink",absolute(paths[1])?),common:absolute(paths[2])?})
+    }
+    pub fn file(&self, file:&str)->String {format!("{}/{}",self.root,file)}
+    pub fn data(&self, file:&str)->String {format!("{}/{}",self.state,file)}
+    pub fn exclude(&self,patterns:&[&str])->Outcome {
+        let path=format!("{}/info/exclude",self.common);
+        locked(&format!("{path}.teamlink.lock"),500,||{
+            let cur=read(&path)?;
+            let mut text=cur.str().to_string();
+            for pattern in patterns {
+                if text.lines().any(|s|s==*pattern) {continue;}
+                if !text.is_empty()&&!text.ends_with('\n'){text.push('\n');}
+                text.push_str(pattern);
+                text.push('\n');
+            }
+            if text==cur.str(){return Ok(V::Null);}
+            write(&path,&text)
+        })
+    }
+}
+
+pub struct Context {pub tree:Tree,pub server:String,pub repo:String,pub id:V}
+
+impl Context {
+    pub fn open(tree:Tree)->Result<Self,Fault> {
+        let cfg=json(&tree.file(".teamlink.json"))?;
+        let server=cfg.s("server").trim_end_matches('/').to_string();
+        let repo=cfg.s("repoId").to_string();
+        if server.is_empty()||repo.is_empty() {return Err(fail(400,"未关联仓库，先运行 teamlink link"));}
+        let id=identities()?.get(&server).clone();
+        if id.s("memberId").is_empty()||id.s("deviceId").is_empty()||id.s("privateKey").is_empty() {
+            return Err(fail(401,format!("本机还没有加入 {server}，先运行 teamlink setup")));
+        }
+        Ok(Self{tree,server,repo,id})
+    }
+    pub fn owner(&self) -> V {obj!("server":&self.server,"repoId":&self.repo,"memberId":self.id.s("memberId"))}
+    pub fn owns(&self, owner:&V)->bool {
+        owner.s("server")==self.server && owner.s("repoId")==self.repo && owner.s("memberId")==self.id.s("memberId")
+    }
+    pub fn request(&self, name:&str, data:V, timeout:i64)->Outcome {
+        crate::http::request(&self.server,&self.id,name,data,timeout)
+    }
+}
+
+pub fn origin()->&'static str {
+    let flags=["CLAUDECODE","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_SESSION_ID","CODEX_THREAD_ID",
+        "CODEX_SANDBOX","CODEX_SANDBOX_NETWORK_DISABLED","CODEX_CI","AI_AGENT"];
+    if crate::platform::tty() && !flags.iter().any(|k|!env(k).is_empty()) {"person"} else {"ai"}
+}
+
+pub fn timestamp() -> Text {iso(now())}

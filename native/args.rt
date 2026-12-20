@@ -1,0 +1,38 @@
+//! Strict option parsing for the native entry. Message grammar lives in command.rt.
+use crate::{assets,fail,Outcome,V};
+
+pub fn usage(name:&str)->String {
+    for &(k,text) in assets::USAGE {if name==k{return text.to_string();}}
+    format!("teamlink {name}")
+}
+pub fn bad(name:&str)->crate::Fault {fail(400,format!("用法：{}",usage(name)))}
+
+pub fn parse(name:&str,args:&[String],flags:&[&str],options:&[&str],multiple:&[&str],max_pos:usize)->Outcome {
+    let mut fields=obj!();
+    let mut pos=Vec::new();
+    let mut rest=args.iter();
+    let mut bare=false;
+    while let Some(arg)=rest.next(){
+        if !bare && arg=="--" {bare=true; continue;}
+        if bare || !arg.starts_with('-') {
+            if pos.len()>=max_pos{return Err(bad(name));}
+            pos.push(V::from(arg));
+            continue;
+        }
+        let item=arg.strip_prefix("--").ok_or_else(||bad(name))?;
+        let (key,val)=match item.split_once('='){Some((k,v))=>(k,Some(v)),None=>(item,None)};
+        let many=multiple.contains(&key);
+        if !many && fields.has(key){return Err(fail(400,format!("参数重复：--{key}")));}
+        if flags.contains(&key) && val.is_none(){fields.set(key,true);continue;}
+        if !options.contains(&key)&&!many{return Err(fail(400,format!("不认识的参数 --{key}\n用法：{}",usage(name))));}
+        let v=match val {
+            Some(v)=>v,
+            None=>rest.next().map(String::as_str).filter(|s|!s.starts_with('-')).unwrap_or(""),
+        };
+        if v.trim().is_empty(){return Err(fail(400,format!("--{key} 后面要写值\n用法：{}",usage(name))));}
+        if many {let mut all=fields.a(key).to_vec();all.push(V::from(v));fields.set(key,all);}
+        else {fields.set(key,v);}
+    }
+    fields.set("pos",pos);
+    Ok(fields)
+}

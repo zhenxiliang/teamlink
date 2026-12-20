@@ -92,7 +92,7 @@ os.execv(exe, [exe, *args])
     return path
 
 
-def build(source, target, scratch):
+def build(source, target, scratch, *, linker=None):
     exe, tools = check(CACHE)
     if source.suffix not in ('.rt', '.crates') or not source.is_file():
         sys.exit('provide a .rt entry point or a .crates file')
@@ -134,6 +134,10 @@ def build(source, target, scratch):
                    RATTLE_BIN=str(relative_driver(tmp)), RATTLE_NATIVE_COMPILER=str(exe),
                    RATTLE_LIB='none', RATTLE_STORE=str(scratch / 'store'),
                    CLANG_MODULE_CACHE_PATH=str(scratch / 'clang'))
+        if linker:
+            # Only the in-tree application builder can provide the fixed
+            # system linker. Ordinary .rt builds do not inherit CC or flags.
+            env.update(CC='teamlink-link', PATH=str(linker.parent)+':'+env['PATH'])
         # Build cache and SDK metadata are sufficient. Never pass the invoking
         # shell's tokens/SSH agent or write to the user's home configuration.
         profile = f'''(version 1)

@@ -1,6 +1,5 @@
-//! Values for the private, line-delimited exchange with the Node I/O adapter.
-//! HTTP parsing, authentication and body size checks precede this channel.
-//! No evaluation, serde, foreign code or per-field round trips.
+//! JSON values used by both the in-process runtime and the compatibility
+//! pipe. External input is bounded at the transport and parsed strictly.
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -112,7 +111,7 @@ fn quote(text: &str, out: &mut String) {
 
 // Input is canonical JSON.stringify output, not raw remote HTTP data. Structured
 // fields are integral; other JSON numbers stay numbers (in particular not null).
-struct Reader<'a> { src: &'a str, pos: usize }
+struct Reader<'a> { src: &'a str, pos: usize, external: bool }
 
 impl<'a> Reader<'a> {
     fn peek(&self) -> u8 { self.src.as_bytes().get(self.pos).copied().unwrap_or(0) }
@@ -170,7 +169,34 @@ impl<'a> Reader<'a> {
             s.push(self.escape()?);
         }
     }
+    fn space(&mut self) {
+        if self.external {
+            while matches!(self.peek(), b' ' | b'\t' | b'\r' | b'\n') { self.pos += 1; }
+        }
+    }
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        while self.peek().is_ascii_digit() { self.pos += 1; }
+        self.pos > start
+    }
+    fn number(&mut self) -> Option<V> {
+        let start = self.pos;
+        self.take(b'-');
+        if !self.take(b'0') && !self.digits() { return None; }
+        if self.take(b'.') && !self.digits() { return None; }
+        if self.take(b'e') || self.take(b'E') {
+            if !self.take(b'+') { self.take(b'-'); }
+            if !self.digits() { return None; }
+        }
+        let token = &self.src[start..self.pos];
+        if token.len() > 1024 { return None; }
+        match token.parse::<i64>() {
+            Ok(n) => Some(V::Int(n)),
+            Err(_) => Some(V::Decimal(token.to_string())),
+        }
+    }
     fn value(&mut self, level: usize) -> Option<V> {
+        self.space();
         if level > 48 { return None; }
         match self.peek() {
             b'n' => self.word("null", V::Null),
@@ -179,10 +205,12 @@ impl<'a> Reader<'a> {
             b'"' => Some(V::Text(self.text()?)),
             b'[' => {
                 self.pos += 1;
+                self.space();
                 let mut a = Vec::new();
                 if !self.take(b']') {
                     loop {
                         a.push(self.value(level + 1)?);
+                        self.space();
                         if self.take(b']') { break; }
                         if !self.take(b',') { return None; }
                     }
@@ -191,34 +219,41 @@ impl<'a> Reader<'a> {
             }
             b'{' => {
                 self.pos += 1;
+                self.space();
                 let mut pairs = Vec::new();
+                let mut seen = if self.external { Some(std::collections::HashSet::new()) } else { None };
                 if !self.take(b'}') {
                     loop {
+                        self.space();
                         let key = self.text()?;
+                        if let Some(ref mut keys) = seen {
+                            if !keys.insert(key.clone()) { return None; }
+                        }
+                        self.space();
                         if !self.take(b':') { return None; }
                         pairs.push((key, self.value(level + 1)?));
+                        self.space();
                         if self.take(b'}') { break; }
                         if !self.take(b',') { return None; }
                     }
                 }
                 Some(V::Map(pairs))
             }
-            b'0'..=b'9' | b'-' => {
-                let start = self.pos;
-                while matches!(self.peek(), b'0'..=b'9' | b'-' | b'+' | b'e' | b'E' | b'.') { self.pos += 1; }
-                let token = &self.src[start..self.pos];
-                match token.parse::<i64>() {
-                    Ok(n) => Some(V::Int(n)),
-                    Err(_) => token.parse::<f64>().ok().map(|_| V::Decimal(token.to_string())),
-                }
-            }
+            b'0'..=b'9' | b'-' => self.number(),
             _ => None,
         }
     }
 }
 
 pub fn decode(line: &str) -> Option<V> {
-    let mut r = Reader { src: line, pos: 0 };
+    let mut r = Reader { src: line, pos: 0, external: false };
     let v = r.value(0)?;
     if r.pos == line.len() { Some(v) } else { None }
+}
+
+pub fn external(text: &str) -> Option<V> {
+    let mut r = Reader { src:text, pos:0, external:true };
+    let v = r.value(0)?;
+    r.space();
+    if r.pos == text.len() {Some(v)} else {None}
 }

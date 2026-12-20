@@ -1,6 +1,6 @@
 //! Command semantics. The I/O adapter never sends a private key or git
 //! working tree here. Printing is an effect: acknowledge only after it drains.
-use crate::{effect, fail, render::space, Fault, Outcome, V};
+use crate::{Port, fail, render::space, Fault, Outcome, V};
 
 pub fn basis(word: &str) -> V {
     let normalized = word.trim_matches(space).to_lowercase();
@@ -81,7 +81,7 @@ fn target<'a>(args: &'a [V], usage: &str) -> Result<(&'a str, String), Fault> {
     Ok((who, text.to_string()))
 }
 
-fn print(line: &str) -> Outcome { effect("print", V::from(line)) }
+fn print(io: &mut dyn Port, line: &str) -> Outcome { io.effect("print", V::from(line)) }
 
 fn report(x: &V, sent: &V) -> String {
     let text = sent.s("text");
@@ -92,45 +92,45 @@ fn report(x: &V, sent: &V) -> String {
     text.to_string()
 }
 
-fn ask(x: &V) -> Outcome {
+fn ask(io: &mut dyn Port, x: &V) -> Outcome {
     let opts = wait(x.a("args"), x.s("usage"))?;
     let seconds = opts.n("waitSeconds");
     let args: Vec<V> = opts.a("args").iter().filter(|v| v.str() != "--anyway").cloned().collect();
     let (who, text) = target(&args, x.s("usage"))?;
     if args.len() == opts.a("args").len() {
-        let facts = effect("known", V::from(&text))?;
+        let facts = io.effect("known", V::from(&text))?;
         if !facts.list().is_empty() {
             let mut lines = vec!["没有发出：团队事实里已经有相关的记录，先看能不能直接用（全文在对应的文件里）：".to_string()];
             for f in facts.list() { lines.push(format!("{}\n    {}", f.s("line"), f.s("file"))); }
             lines.push(format!("它答不了你的问题、或者你要确认它现在还对，加 --anyway 再问：teamlink ask {who} \"…\" --anyway"));
-            return print(&lines.join("\n"));
+            return print(io, &lines.join("\n"));
         }
     }
-    let sent = crate::outgoing::send(obj!("type":"question", "summary":text, "to":vec![V::from(who)], "claims":V::List(vec![])))?;
+    let sent = crate::outgoing::send(io, obj!("type":"question", "summary":text, "to":vec![V::from(who)], "claims":V::List(vec![])))?;
     let receipt = sent.get("response");
     if seconds == 0 || receipt.nil() || !receipt.a("presence").iter().any(|v| v.b("online")) {
-        return print(&report(x, &sent));
+        return print(io, &report(x, &sent));
     }
-    print(&format!("{}正在等回答（最多 {seconds} 秒）……", report(x,&sent)))?;
+    print(io, &format!("{}正在等回答（最多 {seconds} 秒）……", report(x,&sent)))?;
     let recipient = receipt.get("recipients").at(0);
-    let got = crate::outgoing::wait(receipt.s("id"), if recipient.nil() { who } else { recipient.str() }, seconds*1000)?;
-    print(got.s("text"))?;
+    let got = crate::outgoing::wait(io, receipt.s("id"), if recipient.nil() { who } else { recipient.str() }, seconds*1000)?;
+    print(io, got.s("text"))?;
     if !got.a("ids").is_empty() {
-        effect("confirm", got.get("ids").clone())?;
+        io.effect("confirm", got.get("ids").clone())?;
     }
     Ok(V::Null)
 }
 
-fn reply(x: &V) -> Outcome {
+fn reply(io: &mut dyn Port, x: &V) -> Outcome {
     let opts = option(x.a("args"), "basis", x.s("usage"))?;
     let (who, text) = target(opts.a("args"), x.s("usage"))?;
     let why = reply_basis(opts.get("value"), x.s("via"), x.s("usage"))?;
-    let sent = crate::outgoing::send(obj!("type":"answer", "summary":text, "replyTo":who, "via":x.s("via"),
+    let sent = crate::outgoing::send(io, obj!("type":"answer", "summary":text, "replyTo":who, "via":x.s("via"),
         "basis":why, "to":V::List(vec![]), "claims":V::List(vec![])))?;
-    print(&report(x, &sent))
+    print(io, &report(x, &sent))
 }
 
-fn fact(x: &V) -> Outcome {
+fn fact(io: &mut dyn Port, x: &V) -> Outcome {
     let usage = x.s("usage");
     let from = option(x.a("args"), "from", usage)?;
     let opts = option(from.a("args"), "basis", usage)?;
@@ -141,19 +141,19 @@ fn fact(x: &V) -> Outcome {
         return Err(fail(400, format!("--basis 只能是 本人确认、查证过，收到：{}\n用法：{usage}", opts.s("value"))));
     }
     let body = opts.a("args").iter().skip(1).map(V::str).collect::<Vec<_>>().join(" ");
-    let r = effect("record", obj!("title":title, "body":body, "basis":why, "from":from.s("value").trim_matches(space)))?;
+    let r = io.effect("record", obj!("title":title, "body":body, "basis":why, "from":from.s("value").trim_matches(space)))?;
     let location = format!("{}（依据：{}，来源：{}）", r.s("file"), r.s("basis"), r.s("source").split('，').next().unwrap_or(""));
     match r.s("action") {
-        "unchanged" => return print(&format!("团队事实里已经有这一条，内容一样，没有改动：{location}")),
-        "created" => { print(&format!("已记进团队事实：{location}"))?; }
-        "updated" => { print(&format!("已更正团队事实：{location}，原来的内容挪到了“以前”"))?; }
+        "unchanged" => return print(io, &format!("团队事实里已经有这一条，内容一样，没有改动：{location}")),
+        "created" => { print(io, &format!("已记进团队事实：{location}"))?; }
+        "updated" => { print(io, &format!("已更正团队事实：{location}，原来的内容挪到了“以前”"))?; }
         _ => return Err(fail(500, "团队事实写入失败")),
     }
-    print("跟着你的改动一起提交；合并以后，队友的 AI 问之前会先查到它。")
+    print(io, "跟着你的改动一起提交；合并以后，队友的 AI 问之前会先查到它。")
 }
 
-fn facts(x: &V) -> Outcome {
-    let result = effect("facts", x.get("args").clone())?;
+fn facts(io: &mut dyn Port, x: &V) -> Outcome {
+    let result = io.effect("facts", x.get("args").clone())?;
     let lines = result.a("lines");
     let query = x.a("args").iter().map(V::str).collect::<Vec<_>>().join(" ");
     let dir = x.s("dir");
@@ -164,27 +164,27 @@ fn facts(x: &V) -> Outcome {
         } else {
             format!("团队事实（{dir}/）里没有和「{query}」相关的记录。只有队友知道的，用 teamlink ask 问。")
         };
-        return print(&empty);
+        return print(io, &empty);
     }
     let head = if all { format!("团队事实（{dir}/，共 {} 条）：", lines.len()) }
         else if result.b("exact") { format!("团队事实里含「{query}」的：") }
         else { format!("团队事实里没有含「{query}」的，可能相关的：") };
     let text = lines.iter().map(V::str).collect::<Vec<_>>().join("\n");
-    print(&format!("{head}\n{text}\n全文在 {dir}/<主题>.md。"))
+    print(io, &format!("{head}\n{text}\n全文在 {dir}/<主题>.md。"))
 }
 
-fn inbox(x: &V) -> Outcome {
+fn inbox(io: &mut dyn Port, x: &V) -> Outcome {
     // Keep full unbounded inbox content in the I/O adapter.
-    let result = effect("inbox", V::from(x.b("all")))?;
+    let result = io.effect("inbox", V::from(x.b("all")))?;
     if result.b("printed") { return Ok(V::Null); }
-    print(&format!("连不上服务器（在 AI 工具的沙箱里这很正常）。消息由 hook 自动送到，已送到的全文在 {}。", x.s("received")))?;
+    print(io, &format!("连不上服务器（在 AI 工具的沙箱里这很正常）。消息由 hook 自动送到，已送到的全文在 {}。", x.s("received")))?;
     let batches = result.a("batches");
-    if batches.is_empty() { return print("还没有收到过消息。"); }
+    if batches.is_empty() { return print(io, "还没有收到过消息。"); }
     let body = batches.iter().map(V::str).collect::<Vec<_>>().join("\n\n---\n\n");
-    print(&format!("以下是最新的 {} 批：\n\n{body}", batches.len()))
+    print(io, &format!("以下是最新的 {} 批：\n\n{body}", batches.len()))
 }
 
-pub fn run(x: &V) -> Outcome {
+pub fn run(io: &mut dyn Port, x: &V) -> Outcome {
     match x.s("action") {
         "claim" => claim(x.s("text")),
         "basis" => Ok(basis(x.s("word"))),
@@ -194,15 +194,15 @@ pub fn run(x: &V) -> Outcome {
         "notify" => {
             let mut claims = Vec::new();
             for c in x.a("claim") { claims.push(claim(c.str())?); }
-            let sent = crate::outgoing::send(obj!("type":"message", "summary":x.s("summary"), "to":x.get("to"), "claims":claims))?;
-            print(&report(x, &sent))
+            let sent = crate::outgoing::send(io, obj!("type":"message", "summary":x.s("summary"), "to":x.get("to"), "claims":claims))?;
+            print(io, &report(x, &sent))
         }
-        "ask" => ask(x),
-        "reply" => reply(x),
-        "fact" => fact(x),
-        "facts" => facts(x),
-        "inbox" => inbox(x),
-        "pending" | "thread" => crate::conversation::command(x),
+        "ask" => ask(io, x),
+        "reply" => reply(io, x),
+        "fact" => fact(io, x),
+        "facts" => facts(io, x),
+        "inbox" => inbox(io, x),
+        "pending" | "thread" => crate::conversation::command(io, x),
         _ => Err(fail(400, "unknown command")),
     }
 }

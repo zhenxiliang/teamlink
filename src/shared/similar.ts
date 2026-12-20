@@ -3,11 +3,9 @@
 // 宁可漏报，不能乱报：漏了顶多多问一次，乱报会挡住该问的问题。
 
 /** 提问里常见、不说明问的是什么的二元组：“……是多少”“怎么……”。不算进特征，免得两句不相干的问句因为它们显得很像。 */
-const FILLER = new Set([
-  '多少', '是多', '什么', '是什', '怎么', '怎样', '如何', '为什', '这个', '那个', '一下', '是不', '不是', '是否', '可以', '能不',
-  '现在', '我们', '你们', '他们', '有没', '没有', '的是', '时候', '么时', '么样', '请问', '一个', '哪个', '哪些',
-]);
-const WORD_STOP = new Set(['the', 'is', 'are', 'what', 'how', 'which', 'does', 'do', 'of', 'to', 'for', 'and', 'or', 'in', 'on', 'it', 'we', 'you']);
+import stops from './contracts/stopwords.json' with { type: 'json' };
+const FILLER = new Set(stops.FILLER);
+const WORD_STOP = new Set(stops.WORD_STOP);
 
 /** 一段文字的特征：中文二元组（单独一个汉字时就是它自己）、两个字母以上的英文词和数字。 */
 export function grams(text: string): Set<string> {

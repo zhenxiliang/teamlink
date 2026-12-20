@@ -18,7 +18,7 @@ export async function connectorPackage(root = APP_ROOT) {
   const paths = ['package.json', 'LICENSE', 'bin/check-core.js', 'bin/teamlink.js', 'bin/teamlink-server.js', 'rattle/teamlink.crates'];
   for (const dir of ['src', 'rattle/src']) {
     const sources = readdirSync(join(root, dir), { recursive: true, encoding: 'utf8' })
-      .filter(f => !f.split('/').some(part => part.startsWith('.')) && /\.(ts|mjs|rt|sh|sql)$/.test(f)).sort();
+      .filter(f => !f.split('/').some(part => part.startsWith('.')) && (/\.(ts|mjs|rt|sh|sql)$/.test(f) || /^shared\/contracts\/[a-z-]+\.(json|md)$/.test(f))).sort();
     paths.push(...sources.map(f => join(dir, f)));
   }
   for (const platform of TARGETS) {

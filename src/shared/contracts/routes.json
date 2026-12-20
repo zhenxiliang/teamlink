@@ -1,0 +1,62 @@
+{
+  "health": [
+    "GET",
+    "/healthz"
+  ],
+  "join": [
+    "POST",
+    "/api/v2/join"
+  ],
+  "whoami": [
+    "GET",
+    "/api/v2/whoami"
+  ],
+  "repos": [
+    "GET",
+    "/api/v2/repos"
+  ],
+  "start": [
+    "POST",
+    "/api/v2/sessions/start"
+  ],
+  "activity": [
+    "POST",
+    "/api/v2/activity"
+  ],
+  "stopCheck": [
+    "POST",
+    "/api/v2/sessions/stop-check"
+  ],
+  "end": [
+    "POST",
+    "/api/v2/sessions/end"
+  ],
+  "acks": [
+    "POST",
+    "/api/v2/acks"
+  ],
+  "send": [
+    "POST",
+    "/api/v2/notices"
+  ],
+  "takeAnswers": [
+    "POST",
+    "/api/v2/answers/take"
+  ],
+  "notice": [
+    "GET",
+    "/api/v2/notice"
+  ],
+  "pending": [
+    "GET",
+    "/api/v2/pending"
+  ],
+  "thread": [
+    "GET",
+    "/api/v2/thread"
+  ],
+  "inbox": [
+    "GET",
+    "/api/v2/inbox"
+  ]
+}
