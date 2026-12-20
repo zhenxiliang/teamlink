@@ -203,7 +203,7 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
       };
       let res: SendResponse;
       try {
-        res = await call<SendResponse>(cfg.server, identity, 'POST', '/api/v2/notices', payload, left);
+        res = await call(cfg.server, identity, 'send', payload, left);
       } catch (e) {
         if (e instanceof NetworkError) {
           if (!answered) result.networkError = e.message;

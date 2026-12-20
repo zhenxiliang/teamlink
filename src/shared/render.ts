@@ -157,7 +157,7 @@ export function renderTeammates(list: Teammate[], now: number, others: string[] 
 
 export interface BatchInput {
   /** 候选条目，已经按送达顺序排好（提问 → 回答 → 消息，同类按创建时间）。 */
-  items: RenderItem[];
+  items: readonly RenderItem[] | { length: number; at(index: number): RenderItem };
   /** 队友段，只在开工时给。 */
   teammates?: Teammate[];
   /** 队友段里没有的其他成员名（不含自己，含 7 天内没开过工的），只在开工时给。 */
@@ -204,19 +204,25 @@ export function renderBatch(input: BatchInput): Batch {
   // “另有 N 条”紧跟在消息后面（它说的是消息），队友段放在最后
   const assemble = (entries: string[], rest: number) =>
     [`<${tag}>`, HEADER, ...entries, ...(rest > 0 ? [moreLine(rest)] : []), ...(team ? [team] : []), `</${tag}>`].join('\n');
-  const fits = (entries: string[], rest: number) => budget === Infinity || Buffer.byteLength(assemble(entries, rest)) <= budget;
-
+  // 每加一条只多一个换行和这条本身。剩余条数的位数会变，每轮按实际值计算；
+  // inbox 没有上限，不为每一条复制、拼接一次整个前缀。
+  let used = budget === Infinity ? 0 : Buffer.byteLength(assemble([], 0));
   const entries: string[] = [];
   for (let i = 0; i < items.length; i++) {
+    const item = items.at(i);
+    if (!item) throw new Error('送达队列与消息正文不一致');
     const rest = items.length - i - 1;
-    let entry = renderEntry(items[i], i + 1, undefined, hints);
-    if (!fits([...entries, entry], rest)) {
-      if (i > 0) break;
-      // 第一条自己就超了：声明从后往前截，至少留一处，其余写成“等 N 处”
-      for (let k = items[i].claims.length - 1; k >= 1; k--) {
-        entry = renderEntry(items[i], i + 1, k, hints);
-        if (fits([entry], rest)) break;
+    let entry = renderEntry(item, i + 1, undefined, hints);
+    if (budget !== Infinity) {
+      const available = budget - used - 1 - (rest > 0 ? 1 + Buffer.byteLength(moreLine(rest)) : 0);
+      let size = Buffer.byteLength(entry);
+      if (i > 0 && size > available) break;
+      // 保留原有第一条的规则：从后往前省略声明，但至少留一处，不截正文。
+      for (let k = item.claims.length - 1; size > available && k >= 1; k--) {
+        entry = renderEntry(item, i + 1, k, hints);
+        size = Buffer.byteLength(entry);
       }
+      used += 1 + size;
     }
     entries.push(entry);
   }

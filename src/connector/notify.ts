@@ -5,15 +5,16 @@
 
 import { randomUUID } from 'node:crypto';
 import type { Basis, Claim, NoticeType, NoticeVia, SendResponse, TakeAnswersResponse } from '../shared/protocol.ts';
-import { claimError, MAX_CLAIMS, MAX_SUMMARY_CHARS, TOOLS } from '../shared/protocol.ts';
+import { messageContent, recipientNames } from '../shared/message.ts';
+import { MAX_ACKS, TOOLS } from '../shared/protocol.ts';
 import { normalizeText } from '../shared/render.ts';
-import { call, ClientError, NetworkError } from './client.ts';
+import { call, ClientError, NetworkError, ReceiptError } from './client.ts';
 import type { Identity, RepoConfig } from './config.ts';
 import { installedTools } from './install.ts';
 import { originOf } from './origin.ts';
 import { OUTBOX_DIR, outboxCounts, reasonText, REJECTED, saveToOutbox, sentText } from './outbox.ts';
 import { markAnswer, saveItems, saveReceived, type AnswerState } from './received.ts';
-import { backoffActive, lastHookRun, loadLastSession, loadMembers, openSessions, stateDirOf, stuckReason } from './state.ts';
+import { backoffActive, lastHookRun, loadMembers, sendingState, stuckReason } from './state.ts';
 
 export interface Outgoing {
   type: NoticeType;
@@ -60,39 +61,6 @@ function hooksRunning(dir: string | null): boolean {
   return dir !== null && TOOLS.some((t) => Date.now() - Date.parse(lastHookRun(dir, t)?.at ?? '') < HOOK_RECENT_MS);
 }
 
-/**
- * 有会话还开着、它的 hook 5 分钟内运行过：暂存的马上会被补发。按会话看（last-session.json，会话结束时去掉）：
- * 同一个工具的另一个会话结束了，不影响还开着的这个。
- */
-function sessionActive(root: string): boolean {
-  return openSessions(root).some((s) => Date.now() - Date.parse(s.at) < HOOK_ACTIVE_MS);
-}
-
-/** 和服务器一样的检查，在存进发件箱之前做：沙箱里连不上服务器时，错了也能当场知道。 */
-function check(input: Outgoing, summary: string): void {
-  const length = [...summary].length;
-  if (length > MAX_SUMMARY_CHARS) throw new Error(`说明最多 ${MAX_SUMMARY_CHARS} 字，这条有 ${length} 字：请精简后重发`);
-  if (input.claims.length > MAX_CLAIMS) throw new Error(`声明最多 ${MAX_CLAIMS} 条，这条有 ${input.claims.length} 条：只列最要紧的`);
-  for (const c of input.claims) {
-    const why = claimError(c);
-    if (why) throw new Error(why);
-  }
-  // 只带声明、不写说明的消息服务器也收（旧发件箱里有这种），提问和回答必须有内容
-  if (summary.trim() === '' && (input.type !== 'message' || input.claims.length === 0)) throw new Error(input.type === 'message' ? '缺少说明：--summary "改了什么、为什么"' : '缺少内容');
-}
-
-/** 收件人：必须写；hook 存下的成员名单里没有的名字当场报错；写了自己就去掉自己。 */
-function recipients(root: string, cfg: RepoConfig, identity: Identity, names: string[]): string[] {
-  const wanted = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
-  if (wanted.length === 0) throw new Error('没写发给谁：用 --to 成员名 点名（可以写多次）');
-  const members = loadMembers(root, cfg.server);
-  const unknown = members ? wanted.filter((n) => !members.includes(n)) : [];
-  if (members && unknown.length > 0) throw new Error(`找不到成员：${unknown.join('、')}。现有成员：${members.join('、')}`);
-  const to = wanted.filter((n) => n !== identity.name);
-  if (to.length === 0) throw new Error('不能只发给你自己');
-  return to;
-}
-
 function mark(root: string, input: Outgoing, state: AnswerState, summary: string, reason?: string): void {
   if (input.type !== 'answer' || !input.replyTo) return;
   try {
@@ -109,24 +77,24 @@ export async function sendNotice(root: string, cfg: RepoConfig, identity: Identi
 
 /** 同 sendNotice，另外带回服务器的响应（ask --wait 要用通知号和对方在不在线）。 */
 export async function send(root: string, cfg: RepoConfig, identity: Identity, input: Outgoing): Promise<Sent> {
-  const summary = input.summary.trimEnd();
-  check(input, summary);
-  const to = input.type === 'answer' ? [] : recipients(root, cfg, identity, input.to);
-  // 归属的会话由 hook 记下（只用来按会话限流），没有就按成员限流
-  const last = loadLastSession(root);
+  const content = messageContent(input.type, input.summary, input.claims);
+  if ('error' in content) throw new Error(content.error);
+  const { summary, claims } = content;
+  const { dir, sessions, last } = sendingState(root);
+  const target = input.type === 'answer' ? { names: [] } : recipientNames(input.to, identity.name, loadMembers(dir, cfg.server));
+  if ('error' in target) throw new Error(target.error);
   const payload = {
     repoId: cfg.repoId,
     ...(last ? { tool: last.tool, sessionId: last.sessionId } : {}),
     type: input.type,
     summary,
-    claims: input.claims,
-    ...(input.type === 'answer' ? { replyTo: input.replyTo, ...(input.basis ? { basis: input.basis } : {}) } : { to }),
+    claims,
+    ...(input.type === 'answer' ? { replyTo: input.replyTo, ...(input.basis ? { basis: input.basis } : {}) } : { to: target.names }),
     // 谁写的：存进发件箱的也带着，补发时还是当时判断的结果
     via: input.via ?? originOf(),
     // 直连超时、改存发件箱后再补发时，服务器可能其实已经收到了：凭这个编号去重
     clientId: randomUUID(),
   };
-  const dir = stateDirOf(root);
   const stuck = stuckReason(dir);
   const queue = (behind = false): Sent => {
     saveToOutbox(root, payload);
@@ -138,12 +106,17 @@ export async function send(root: string, cfg: RepoConfig, identity: Identity, in
   if (backoffActive(dir)) return queue();
   // 发件箱里还有待补发的、又有会话开着（马上有 hook 来补发）：也存进去排在后面，更正的回答不会比原回答先到。
   // 会话都结束了、或者补发卡住了（服务器一直回 401、426、5xx）时照旧直连，不然会一直排在后面；直连出错时 AI 当场就能看到原因
-  if (!stuck && outboxCounts(root).pending > 0 && sessionActive(root)) return queue(true);
+  const active = sessions.some((s) => Date.now() - Date.parse(s.at) < HOOK_ACTIVE_MS);
+  if (!stuck && active && outboxCounts(root).pending > 0) return queue(true);
   let res: SendResponse;
   try {
-    res = await call<SendResponse>(cfg.server, identity, 'POST', '/api/v2/notices', payload, SEND_TIMEOUT_MS);
+    res = await call(cfg.server, identity, 'send', payload, SEND_TIMEOUT_MS);
   } catch (e) {
     if (e instanceof NetworkError) return queue();
+    if (e instanceof ReceiptError) {
+      const saved = queue();
+      return { ...saved, text: saved.text.replace('暂时连不上服务器', e.message) };
+    }
     if (e instanceof ClientError && REJECTED.has(e.status)) mark(root, input, 'rejected', summary, reasonText(e.message));
     throw e;
   }
@@ -153,9 +126,6 @@ export async function send(root: string, cfg: RepoConfig, identity: Identity, in
 
 // —— ask --wait ——
 
-/** --wait 不写秒数时等这么久：比 Claude Code 给一条命令的默认时限（2 分钟）短。 */
-export const WAIT_DEFAULT_S = 90;
-export const WAIT_MAX_S = 3600;
 /** 轮询间隔：一开始半秒一次，逐步放慢到 3 秒一次。 */
 const POLL_FIRST_MS = 500;
 const POLL_MAX_MS = 3000;
@@ -176,13 +146,17 @@ export async function waitForAnswer(root: string, cfg: RepoConfig, identity: Ide
   const body = { repoId: cfg.repoId, question: questionId };
   const none = (text: string): Waited => ({ text, ids: [] });
   const name = normalizeText(who, true);
-  const deadline = Date.now() + waitMs;
+  const deadline = performance.now() + waitMs;
+  const timedOut = () => none(`等了 ${Math.round(waitMs / 1000)} 秒，${name} 还没回答。${LATER}`);
   let interval = POLL_FIRST_MS;
   for (;;) {
+    const left = deadline - performance.now();
+    if (left < 1) return timedOut();
     let res: TakeAnswersResponse;
     try {
-      res = await call<TakeAnswersResponse>(cfg.server, identity, 'POST', '/api/v2/answers/take', body, SEND_TIMEOUT_MS);
+      res = await call(cfg.server, identity, 'takeAnswers', body, Math.min(left, SEND_TIMEOUT_MS));
     } catch (e) {
+      if (e instanceof NetworkError && deadline - performance.now() < 1) return timedOut();
       if (e instanceof NetworkError) return none(`等回答时连不上服务器，不等了：${LATER}`);
       if (e instanceof ClientError && e.status === 404) return none(`服务器还不支持 --wait（请管理员升级服务器）：${LATER}`);
       throw e;
@@ -197,9 +171,10 @@ export async function waitForAnswer(root: string, cfg: RepoConfig, identity: Ide
       return { text: res.text, ids: res.ids };
     }
     if (res.online === false) return none(`${name} 下线了，不等了：他下次开工时会看到提问。${LATER}`);
-    const left = deadline - Date.now();
-    if (left <= 0) return none(`等了 ${Math.round(waitMs / 1000)} 秒，${name} 还没回答。${LATER}`);
-    await new Promise((ok) => setTimeout(ok, Math.min(interval, left)));
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return timedOut();
+    await new Promise((ok) => setTimeout(ok, Math.min(interval, remaining)));
+    if (remaining <= interval) return timedOut();
     interval = Math.min(POLL_MAX_MS, Math.round(interval * 1.5));
   }
 }
@@ -207,7 +182,13 @@ export async function waitForAnswer(root: string, cfg: RepoConfig, identity: Ide
 /** --wait 拿到的回答打印出去以后，向服务器确认。确认不了也不要紧：服务器没收到确认，hook 会再送一次。 */
 export async function confirmAnswers(cfg: RepoConfig, identity: Identity, ids: string[]): Promise<void> {
   try {
-    await call(cfg.server, identity, 'POST', '/api/v2/acks', { acks: ids }, 3000);
+    // 服务器每次只认前 MAX_ACKS 个；拆批共用一个时间上限，失败的部分由 hook 再送。
+    const deadline = performance.now() + 3000;
+    for (let i = 0; i < ids.length; i += MAX_ACKS) {
+      const left = deadline - performance.now();
+      if (left < 1) return;
+      await call(cfg.server, identity, 'acks', { acks: ids.slice(i, i + MAX_ACKS) }, left);
+    }
   } catch {
     // 见上
   }

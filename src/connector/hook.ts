@@ -5,6 +5,7 @@
 
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ENDPOINTS, type DeliveryEndpoint, type RequestOf, type ResponseOf } from '../shared/endpoints.ts';
 import type { DeliveryResponse, NoticeType, Tool } from '../shared/protocol.ts';
 import { TOOLS } from '../shared/protocol.ts';
 import { call, ClientError, message, NetworkError } from './client.ts';
@@ -171,7 +172,7 @@ async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: 
     case 'session-start': {
       safely(ctx, () => saveLastSession(dir, tool, sessionId));
       if (!ctx.backoff) await flush(ctx);
-      return delivered(ctx, await deliver(ctx, '/api/v2/sessions/start', ctx.backoff ? SHORT_MS : Infinity));
+      return delivered(ctx, await deliver(ctx, 'start', ctx.backoff ? SHORT_MS : Infinity));
     }
     case 'prompt': {
       // 新的一回合：收尾检查可以再拦一次。本地动作，退避期间也要做
@@ -179,14 +180,14 @@ async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: 
       safely(ctx, () => saveLastSession(dir, tool, sessionId));
       if (ctx.backoff) return delivered(ctx, null);
       await flush(ctx);
-      return delivered(ctx, await deliver(ctx, '/api/v2/activity'));
+      return delivered(ctx, await deliver(ctx, 'activity'));
     }
     case 'post-tool': {
       safely(ctx, () => saveLastSession(dir, tool, sessionId));
       // 退避期间不联网，只交出已经存下的补发结果
       if (ctx.backoff) return delivered(ctx, null);
       await flush(ctx);
-      return delivered(ctx, await deliver(ctx, '/api/v2/activity'));
+      return delivered(ctx, await deliver(ctx, 'activity'));
     }
     case 'stop':
       return stop(ctx);
@@ -196,7 +197,7 @@ async function handle(event: HookEvent, tool: Tool, stdin: string, fallbackCwd: 
       safely(ctx, () => forgetLastSession(dir, tool, sessionId));
       // 顺带回传确认：最后一批是收尾时交给 AI 的话，确认只能跟着这个请求走
       const acks = readAcks(ctx);
-      if (await post(ctx, '/api/v2/sessions/end', { tool, sessionId, acks: acks.ids })) safely(ctx, () => clearAcks(acks.files));
+      if (await post(ctx, 'end', { tool, sessionId, acks: acks.ids })) safely(ctx, () => clearAcks(acks.files));
       await flush(ctx);
       // 被退回的留到下次开工交给 AI；只是告知的直接丢掉，不留到下一个会话
       safely(ctx, () => keepRejected(dir, takeAll(ctx)));
@@ -221,12 +222,14 @@ function unreachable(ctx: Ctx, reason: string): void {
 }
 
 /** 发一个请求，超时取剩下的时间（capMs 再设个上限）。出错都返回 null：连不上就设退避，HTTP 错误记日志。 */
-async function post<T>(ctx: Ctx, path: string, body: unknown, capMs = Infinity): Promise<T | null> {
+async function post<K extends DeliveryEndpoint | 'acks' | 'end'>(
+  ctx: Ctx, endpoint: K, body: RequestOf<K>, capMs = Infinity,
+): Promise<ResponseOf<K> | null> {
   if (ctx.down) return null;
   const timeout = Math.min(capMs, ctx.deadline - MARGIN_MS - Date.now());
   if (timeout < 50) return null;
   try {
-    const res = await call<T>(ctx.cfg.server, ctx.identity, 'POST', path, body, timeout);
+    const res = await call(ctx.cfg.server, ctx.identity, endpoint, body, timeout);
     reachable(ctx);
     return res;
   } catch (e) {
@@ -235,7 +238,7 @@ async function post<T>(ctx: Ctx, path: string, body: unknown, capMs = Infinity):
       return null;
     }
     if (e instanceof ClientError) reachable(ctx);
-    logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} ${path}：${message(e)}`);
+    logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} ${ENDPOINTS[endpoint][1]}：${message(e)}`);
     return null;
   }
 }
@@ -282,9 +285,9 @@ function readAcks(ctx: Ctx): PendingAcks {
 }
 
 /** 送达类请求：带上会话和送达确认（没有也带空数组，服务器据此知道这个连接器会回确认）；服务器收下以后删掉本地记的。 */
-async function deliver(ctx: Ctx, path: string, capMs = Infinity): Promise<DeliveryResponse | null> {
+async function deliver(ctx: Ctx, endpoint: DeliveryEndpoint, capMs = Infinity): Promise<DeliveryResponse | null> {
   const acks = readAcks(ctx);
-  const resp = await post<DeliveryResponse>(ctx, path, { repoId: ctx.cfg.repoId, tool: ctx.tool, sessionId: ctx.sessionId, acks: acks.ids }, capMs);
+  const resp = await post(ctx, endpoint, { repoId: ctx.cfg.repoId, tool: ctx.tool, sessionId: ctx.sessionId, acks: acks.ids }, capMs);
   if (resp) safely(ctx, () => clearAcks(acks.files));
   return resp;
 }
@@ -311,7 +314,7 @@ async function remember(ctx: Ctx, resp: DeliveryResponse | null): Promise<void> 
     } catch (e) {
       // 本地记不下（状态目录写不了）：当场向服务器确认，不然这一批会被一遍遍重发
       logHookError(`${ctx.tool} ${ctx.event} ${ctx.root} 记送达确认失败，改成当场确认：${message(e)}`);
-      await post(ctx, '/api/v2/acks', { acks: ids }, SHORT_MS);
+      await post(ctx, 'acks', { acks: ids }, SHORT_MS);
     }
   }
   if (Array.isArray(resp.members)) safely(ctx, () => saveMembers(ctx.dir, ctx.cfg.server, resp.members as string[]));
@@ -341,11 +344,11 @@ async function stop(ctx: Ctx): Promise<Outcome> {
   if (ctx.data.stop_hook_active === true || blocked) {
     // 这次不能再输出，所以不取新消息；但拦下时交给 AI 的那一批要及时确认，不然会话就此闲着，服务器会以为没送到
     const acks = readAcks(ctx);
-    if (acks.ids.length > 0 && !ctx.backoff && (await post(ctx, '/api/v2/acks', { acks: acks.ids }, SHORT_MS))) safely(ctx, () => clearAcks(acks.files));
+    if (acks.ids.length > 0 && !ctx.backoff && (await post(ctx, 'acks', { acks: acks.ids }, SHORT_MS))) safely(ctx, () => clearAcks(acks.files));
     safely(ctx, () => keepRejected(dir, takeAll(ctx)));
     return { output: '' };
   }
-  const resp = await deliver(ctx, '/api/v2/sessions/stop-check', ctx.backoff ? SHORT_MS : Infinity);
+  const resp = await deliver(ctx, 'stopCheck', ctx.backoff ? SHORT_MS : Infinity);
   const notes = takeAll(ctx);
   const rejected = notes.some((n) => n.kind === 'rejected');
   const batch = resp?.hasMessages ? resp : null;

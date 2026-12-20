@@ -1,9 +1,11 @@
 // 带设备签名的 HTTP 客户端。每个请求都带协议版本头和功能版本头；响应里没有协议版本的，说明对面不是这一版的服务器。
 
 import { randomBytes } from 'node:crypto';
+import { ENDPOINTS, type Endpoint, type RequestOf, type ResponseOf } from '../shared/endpoints.ts';
 import { signRequest } from '../shared/crypto.ts';
 import { FEATURES, FEATURES_HEADER, PROTOCOL, PROTOCOL_HEADER } from '../shared/protocol.ts';
 import type { Identity } from './config.ts';
+import { validReceipt } from './responses.ts';
 
 /** 服务器回了错误（状态码不是 2xx），或者回的不是这一版的协议。status 是 HTTP 状态码。 */
 export class ClientError extends Error {
@@ -17,6 +19,13 @@ export class ClientError extends Error {
 /** 连不上服务器或者超时：hook 据此设退避，命令行据此改存发件箱。 */
 export class NetworkError extends Error {}
 
+/** 服务器可能已接受请求，但没有给出能确认结果的回执。补发必须沿用同一 clientId。 */
+export class ReceiptError extends ClientError {
+  constructor() {
+    super(502, '服务器返回的回执不完整，无法确认结果');
+  }
+}
+
 /** 错误的文字（不是 Error 的也转成字符串）。 */
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -27,7 +36,12 @@ function reasonOf(e: unknown): string {
   return code ?? (e instanceof Error ? e.message : String(e));
 }
 
-export async function call<T>(server: string, identity: Identity | null, method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+export async function call<K extends Endpoint>(
+  server: string, identity: Identity | null, endpoint: K, params: RequestOf<K>, timeoutMs = 15_000,
+): Promise<ResponseOf<K>> {
+  const [method, route] = ENDPOINTS[endpoint];
+  const path = method === 'GET' && params ? `${route}?${new URLSearchParams(params as Record<string, string>)}` : route;
+  const body = method === 'POST' ? params : undefined;
   // 签名请求的请求体里加一个随机数（服务器不认识的字段一律忽略）：ed25519 签名是确定的，
   // Codex 并行的几条 hook 在同一毫秒发出同样的请求时签名完全相同，后到的会被当成重放
   const sent = identity && method === 'POST' && body && typeof body === 'object' && !Array.isArray(body) ? { ...body, nonce: randomBytes(8).toString('hex') } : body;
@@ -55,8 +69,13 @@ export async function call<T>(server: string, identity: Identity | null, method:
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
+    if (res.ok) throw new ReceiptError();
     throw new ClientError(res.status, `服务器返回的不是 JSON（HTTP ${res.status}）`);
   }
-  if (!res.ok) throw new ClientError(res.status, (data as { error?: string }).error ?? `HTTP ${res.status}`);
-  return data as T;
+  if (!res.ok) {
+    const error = (data as { error?: unknown } | null)?.error;
+    throw new ClientError(res.status, typeof error === 'string' ? error : `HTTP ${res.status}`);
+  }
+  if (!validReceipt(endpoint, data)) throw new ReceiptError();
+  return data as ResponseOf<K>;
 }

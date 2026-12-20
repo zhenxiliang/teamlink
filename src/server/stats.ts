@@ -5,6 +5,7 @@
 
 import { excerpt } from '../shared/render.ts';
 import { grams, similarity } from '../shared/similar.ts';
+import { parseList } from './schema.ts';
 import { SYSTEM_SENDER, type RepoRow, type Store } from './db.ts';
 
 const MINUTE = 60_000;
@@ -57,25 +58,58 @@ export function durationText(ms: number): string {
   return `${Math.round(ms / DAY)} 天`;
 }
 
-const parseNames = (v: string) => {
-  try {
-    const x = JSON.parse(v) as unknown;
-    return Array.isArray(x) ? x.filter((n): n is string => typeof n === 'string') : [];
-  } catch {
-    return [];
+/**
+ * 和逐对比较同一个标准（Dice ≥ REPEAT_SIMILARITY），只跳过不可能达标的对。
+ * 先处理特征少的问题。先前的问题有 m 个特征，当前问题有 n ≥ m 个：
+ * 达标必须共享至少 ceil(阈值 × (m+n)/2) ≥ ceil(阈值 × m) 个。
+ * 因此先前的问题只需索引 m - ceil(阈值 × m) + 1 个特征，取最少见的来减少候选。
+ * 当前问题用全部特征查，候选仍按原公式复算。密集语料最坏仍可能两两相遇。
+ */
+export function repeatedQuestions(qs: { summary: string; asker: string }[]): RepoStats['repeated'] {
+  const features = qs.map((q) => grams(q.summary));
+  const frequency = new Map<string, number>();
+  for (const set of features) {
+    for (const key of set) frequency.set(key, (frequency.get(key) ?? 0) + 1);
   }
-};
-
-/** 把相似的提问并成组（并查集），返回两条以上的组，问得多的在前。 */
-function repeatedQuestions(qs: { summary: string; asker: string }[]): RepoStats['repeated'] {
-  const g = qs.map((q) => grams(q.summary));
   const parent = qs.map((_, i) => i);
-  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  for (let i = 0; i < qs.length; i++) {
-    for (let j = i + 1; j < qs.length; j++) if (similarity(g[i], g[j]) >= REPEAT_SIMILARITY) parent[find(j)] = find(i);
+  const find = (i: number) => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  };
+  const index = new Map<string, number[]>();
+  const seen = new Uint32Array(qs.length);
+  const order = [...parent].sort((a, b) => features[a].size - features[b].size);
+  for (const i of order) {
+    const set = features[i];
+    if (!set.size) continue;
+    for (const key of set) {
+      for (const j of index.get(key) ?? []) {
+        if (seen[j] === i + 1) continue;
+        seen[j] = i + 1;
+        const a = find(i);
+        const b = find(j);
+        if (a !== b && similarity(features[j], set) >= REPEAT_SIMILARITY) parent[a] = b;
+      }
+    }
+    const count = set.size - Math.ceil(set.size * REPEAT_SIMILARITY) + 1;
+    const rare = [...set].sort((a, b) => frequency.get(a)! - frequency.get(b)!).slice(0, count);
+    for (const key of rare) {
+      const list = index.get(key);
+      if (list) list.push(i);
+      else index.set(key, [i]);
+    }
   }
+  // 仍按原始时间顺序收组，保证代表问题、提问人顺序和并列时的前五名不变。
   const groups = new Map<number, number[]>();
-  qs.forEach((_, i) => groups.set(find(i), [...(groups.get(find(i)) ?? []), i]));
+  for (let i = 0; i < qs.length; i++) {
+    const root = find(i);
+    const group = groups.get(root);
+    if (group) group.push(i);
+    else groups.set(root, [i]);
+  }
   return [...groups.values()]
     .filter((ids) => ids.length > 1)
     .map((ids) => ({ summary: qs[ids[0]].summary, count: ids.length, askers: [...new Set(ids.map((i) => qs[i].asker))] }))
@@ -91,25 +125,22 @@ export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats 
   const name = (id: string, n: string | null) => (id === SYSTEM_SENDER ? 'teamlink 服务器' : (n ?? '已移出团队的成员'));
 
   const questions = store
-    .all<{ id: string; summary: string; created_at: string; sender_member_id: string; asker: string | null; to_names: string }>(
-      `SELECT n.id, n.summary, n.created_at, n.sender_member_id, m.name AS asker, n.to_names FROM notices n
+    .all<{ id: string; summary: string; created_at: string; sender_member_id: string; asker: string | null; to_names: string; first: string | null }>(
+      `SELECT n.id, n.summary, n.created_at, n.sender_member_id, m.name AS asker, n.to_names,
+              (SELECT MIN(a.created_at) FROM notices a WHERE a.type = 'answer' AND a.reply_to = n.id AND a.repo_id = n.repo_id) AS first
+       FROM notices n
        LEFT JOIN members m ON m.id = n.sender_member_id
        WHERE n.repo_id = ? AND n.type = 'question' AND n.created_at >= ? ORDER BY n.created_at, n.rowid`,
       repo.id,
       since,
     )
     .map((q) => ({ ...q, asker: name(q.sender_member_id, q.asker) }));
-  const firstAnswer = new Map(
-    store
-      .all<{ reply_to: string; first: string }>("SELECT reply_to, MIN(created_at) AS first FROM notices WHERE repo_id = ? AND type = 'answer' GROUP BY reply_to", repo.id)
-      .map((r) => [r.reply_to, r.first]),
-  );
   const answerTimes: number[] = [];
   const unanswered: RepoStats['unanswered'] = [];
   for (const q of questions) {
-    const first = firstAnswer.get(q.id);
+    const first = q.first;
     if (first) answerTimes.push(Date.parse(first) - Date.parse(q.created_at));
-    else if (nowMs - Date.parse(q.created_at) >= STALE_MS) unanswered.push({ asker: q.asker, to: parseNames(q.to_names), summary: q.summary, ageMs: nowMs - Date.parse(q.created_at) });
+    else if (nowMs - Date.parse(q.created_at) >= STALE_MS) unanswered.push({ asker: q.asker, to: parseList(q.to_names).filter((n): n is string => typeof n === 'string'), summary: q.summary, ageMs: nowMs - Date.parse(q.created_at) });
   }
 
   const basis: Record<BasisKey, number> = { person: 0, confirmed: 0, checked: 0, guess: 0, none: 0 };
@@ -133,7 +164,7 @@ export function repoStats(store: Store, repo: RepoRow, days: number): RepoStats 
   );
   const askedMost = store
     .all<{ name: string; count: number }>(
-    `SELECT m.name AS name, COUNT(*) AS count FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
+      `SELECT m.name AS name, COUNT(*) AS count FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
      WHERE n.repo_id = ? AND n.type = 'question' AND n.created_at >= ? GROUP BY r.member_id ORDER BY count DESC, m.name LIMIT ?`,
       repo.id,
       since,

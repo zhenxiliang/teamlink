@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { HealthResponse, Tool, WhoamiResponse } from '../shared/protocol.ts';
+import type { HealthResponse, Tool } from '../shared/protocol.ts';
 import { PROTOCOL } from '../shared/protocol.ts';
 import { call, message } from './client.ts';
 import { identityFor, loadIdentities, readRepoConfig, REPO_CONFIG, repoRoot, teamlinkHome, type RepoConfig } from './config.ts';
@@ -108,7 +108,7 @@ function lastRuns(root: string, tools: ToolHooks[], out: (s: string) => void): v
 async function serverStatus(cfg: RepoConfig, out: (s: string) => void): Promise<void> {
   let health: HealthResponse;
   try {
-    health = await call<HealthResponse>(cfg.server, null, 'GET', '/healthz', undefined, 5000);
+    health = await call(cfg.server, null, 'health', undefined, 5000);
   } catch (e) {
     out(`服务器：${message(e)}`);
     return;
@@ -122,7 +122,7 @@ async function serverStatus(cfg: RepoConfig, out: (s: string) => void): Promise<
     return;
   }
   try {
-    const who = await call<WhoamiResponse>(cfg.server, identity, 'GET', '/api/v2/whoami', undefined, 5000);
+    const who = await call(cfg.server, identity, 'whoami', undefined, 5000);
     out(`  身份：${who.member.name}`);
   } catch (e) {
     out(`  身份校验失败：${message(e)}`);

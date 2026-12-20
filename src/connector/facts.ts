@@ -16,7 +16,9 @@ import { excerpt, LINE_BREAKS, normalizeText } from '../shared/render.ts';
 import { reviewFact } from '../shared/review.ts';
 import { coverage, grams, similarity } from '../shared/similar.ts';
 
-export const FACTS_DIR = 'docs/team-facts';
+import { FACTS_DIR } from './config.ts';
+
+export { FACTS_DIR } from './config.ts';
 const README = 'README.md';
 export const MAX_TITLE_CHARS = 40;
 export const MAX_FACT_CHARS = MAX_SUMMARY_CHARS;

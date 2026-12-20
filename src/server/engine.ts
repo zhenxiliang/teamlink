@@ -6,26 +6,29 @@ import { createPublicKey } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
-  Claim,
   DeliveryResponse,
   InboxResponse,
   JoinResponse,
   NoticeItem,
   NoticeType,
-  NoticeVia,
-  Presence,
   SendResponse,
   SessionRef,
   TakeAnswersResponse,
   Teammate,
   Tool,
 } from '../shared/protocol.ts';
-import { BASES, claimError, INJECTION_BUDGET_BYTES, MAX_ACKS, MAX_CLAIMS, MAX_SUMMARY_CHARS, memberNameError, VIAS, type Basis } from '../shared/protocol.ts';
-import { excerpt, normalizeText, renderBatch, type RenderItem } from '../shared/render.ts';
+import { MAX_ACKS, memberNameError } from '../shared/protocol.ts';
+import { excerpt, normalizeText, renderBatch } from '../shared/render.ts';
 import { DEFAULT_POLICY, type Policy } from '../shared/rules.ts';
-import { newId, SYSTEM_SENDER, type DeviceInfo, type MemberRow, type Notice, type QueuedNotice, type RepoRow, type Store, type UndeliveredRow } from './db.ts';
+import { newId, SYSTEM_SENDER, type DeviceInfo, type MemberRow, type RepoRow, type Store, type UndeliveredRow } from './db.ts';
+import { renderDelivery, toItem, toNoticeItem, WAIT_SESSION } from './delivery.ts';
+import { Mailbox, recipientPresence } from './mailbox.ts';
 import { loadPolicy } from './policy.ts';
-import { rejectionMessage, reviewMessage } from '../shared/review.ts';
+import { dispatch, type SendInput } from './dispatch.ts';
+import { ApiError, type EngineConfig } from './service.ts';
+
+export { ApiError, DEFAULT_CONFIG, type EngineConfig } from './service.ts';
+export type { SendInput } from './dispatch.ts';
 
 const DAY = 24 * 3600_000;
 /** 开工时列 7 天内有过会话的队友，最多 8 人。 */
@@ -40,57 +43,6 @@ const TOLD_MAX = 5;
 const TOLD_NAMES = 3;
 const TOLD_EXCERPT_CHARS = 40;
 const TYPE_LABEL: Record<NoticeType, string> = { message: '消息', question: '提问', answer: '回答' };
-/** ask --wait 当场取走的回答记在这个名下（不是哪一个会话）：这个成员的任何会话都把它当成“交给了自己”。 */
-const WAIT_SESSION = 'cli';
-/**
- * 一直没确认时，重发的间隔按交出的次数拉长：resendAfterMs 的 1、6、60、360、2160 倍
- * （默认 10 秒、1 分钟、10 分钟、1 小时，之后每 6 小时）。不设次数上限：没确认就不能算送到，只是越发越慢。
- */
-const RESEND_BACKOFF = [1, 6, 60, 360, 2160];
-
-export interface EngineConfig {
-  dataDir: string;
-  /** 会话没结束、并且这么久之内有活动，就算在线。 */
-  onlineWindowMs: number;
-  /** 每个会话（没有会话时按成员）在 sendWindowMs 内最多发几条：防失控的兜底。 */
-  sendLimit: number;
-  sendWindowMs: number;
-  /** 同一个成员的所有会话加起来，在 sendWindowMs 内最多发几条：会话号是连接器自己报的，换会话号不能绕过限流。 */
-  memberSendLimit: number;
-  /** 一次注入最多多少字节（UTF-8）。 */
-  budgetBytes: number;
-  /** 会话和通知保留多少天。 */
-  retentionDays: number;
-  /** 每天备份一次数据库，保留最近几份；0 是不备份。 */
-  backupKeep: number;
-  /**
-   * 交出去以后这么久还没收到确认，同一个会话再来时重发（再没确认，间隔逐次拉长，见 RESEND_BACKOFF）。
-   * 要比一次 hook 的时限（3.5 秒）长：Codex 并行跑的几条 hook 里，后到的那条还没带上前一条的确认，不能把同一批再给它一遍。
-   */
-  resendAfterMs: number;
-  /** 服务器事件（以前的审计表）和错误写到哪里，默认 stderr。 */
-  log: (line: string) => void;
-}
-
-export const DEFAULT_CONFIG: Omit<EngineConfig, 'dataDir'> = {
-  onlineWindowMs: 30 * 60_000,
-  sendLimit: 30,
-  memberSendLimit: 120,
-  sendWindowMs: 10 * 60_000,
-  budgetBytes: INJECTION_BUDGET_BYTES,
-  retentionDays: 30,
-  backupKeep: 7,
-  resendAfterMs: 10_000,
-  log: (line) => process.stderr.write(`${line}\n`),
-};
-
-export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
 
 /** 送达类请求：开工、prompt 和 post-tool、收尾检查。 */
 export interface DeliverInput extends SessionRef {
@@ -98,40 +50,6 @@ export interface DeliverInput extends SessionRef {
   /** 连接器认不认得 reply --basis 和 teamlink fact（接口层按功能版本头算）：决定注入里附哪一版的写法。不写当作认得。 */
   basisHints?: boolean;
 }
-
-/** 发消息的输入（接口层只做类型上的整理，规则都在这里查）。 */
-export interface SendInput {
-  repoId: string;
-  /** 发送方的会话“工具:会话号”，用于每会话的发送限流。 */
-  sessionKey: string | null;
-  type?: unknown;
-  summary?: unknown;
-  claims?: unknown;
-  to: string[];
-  replyTo: string | null;
-  clientId: string | null;
-  /** 谁写的（AI 会话 / 本人在终端）：连接器报的，不认识的值当作没报。 */
-  via?: unknown;
-  /** 回答的依据（confirmed、checked、guess）：只有回答能带；不认识的值报错，免得依据悄悄丢掉。 */
-  basis?: unknown;
-}
-
-const toItem = (n: QueuedNotice): RenderItem => ({
-  id: n.id,
-  type: n.type,
-  sender: n.sender_member_id === SYSTEM_SENDER ? 'teamlink 服务器' : (n.sender_name ?? '已移出团队的成员'),
-  summary: n.summary,
-  claims: n.claims,
-  replyTo: n.reply_to ? { id: n.reply_to, question: n.question ?? '' } : null,
-  via: n.via,
-  basis: n.basis ?? null,
-});
-
-/** 送达响应里带的结构化内容：连接器存起来，teamlink fact --from 用。 */
-const toNoticeItem = (n: QueuedNotice): NoticeItem => {
-  const r = toItem(n);
-  return { id: r.id, type: r.type, sender: r.sender, via: r.via ?? null, basis: r.basis ?? null, summary: r.summary, replyTo: r.replyTo ?? null, createdAt: n.created_at };
-};
 
 export class Engine {
   readonly store: Store;
@@ -346,47 +264,11 @@ export class Engine {
       const start = p.kind === 'start' || fresh;
       // 先收确认，再选条目：这个请求确认掉的不会又被选中
       this.confirm(member, p.acks);
+      const mailbox = new Mailbox(this.store, member.id, p.repoId);
       const since = this.store.now(-this.config.onlineWindowMs);
-      /** 这个成员在这个仓库里的另一个会话已经不在了（没有、结束了、下线了）。 */
-      const gone = (key: string) => {
-        const s = this.store.session(key);
-        return !s || s.member_id !== member.id || s.repo_id !== p.repoId || s.ended_at !== null || s.last_seen_at < since;
-      };
-      const now = this.store.clock();
-      const resendDelay = (attempts: number) => this.config.resendAfterMs * RESEND_BACKOFF[Math.min(Math.max(attempts, 1), RESEND_BACKOFF.length) - 1];
-      const pending: QueuedNotice[] = [];
-      /** 这些发送人有一条刚交给这个会话、还没确认（可能还在路上）：他后面的先等它。 */
-      const waitFor = new Set<string>();
-      /** 这些发送人有交给这个会话、没确认、还没到重发时间的：他后面有新的要送时，提前一起重发。 */
-      const early = new Map<string, QueuedNotice[]>();
-      for (const n of this.store.pending(member.id, p.repoId)) {
-        const from = n.sender_member_id;
-        if (n.delivered_at !== null) {
-          // 交出去过、还没确认
-          if (n.delivered_session !== sessionKey && n.delivered_session !== WAIT_SESSION) {
-            if (!n.delivered_session || gone(n.delivered_session)) pending.push(n);
-            continue;
-          }
-          const waited = now - Date.parse(n.delivered_at);
-          if (waited >= resendDelay(n.attempts)) pending.push(n);
-          else if (waited < this.config.resendAfterMs) waitFor.add(from);
-          else early.set(from, [...(early.get(from) ?? []), n]);
-          continue;
-        }
-        // 回答先留给提问的那个会话：它还在线时（同一个人的另一个会话，比如另一个 worktree 里的），这次不给，继续排队
-        if (n.type === 'answer' && n.asker_session && n.asker_session !== sessionKey && !gone(n.asker_session)) continue;
-        if (waitFor.has(from)) continue;
-        const held = early.get(from);
-        if (held) {
-          pending.push(...held);
-          early.delete(from);
-        }
-        pending.push(n);
-      }
       const names = this.store.members().map((m) => m.name);
       const teammates = start ? this.teammates(member.id, p.repoId) : [];
-      const batch = renderBatch({
-        items: pending.map(toItem),
+      const { batch, sent } = renderDelivery(mailbox, sessionKey, since, this.config.resendAfterMs, {
         teammates,
         // 队友行里没有的成员（7 天内没开过工的、排在 8 人以外的）也列出名字：AI 开工时就知道能点谁
         others: start ? names.filter((n) => n !== member.name && !teammates.some((t) => t.name === n)) : [],
@@ -396,7 +278,6 @@ export class Engine {
         basisHints: p.basisHints,
       });
       // 只把放进去的记成已交出，其余继续排队。旧连接器不回确认：当场算送到
-      const sent = pending.slice(0, batch.included);
       const legacy = p.acks === undefined;
       for (const n of sent) this.store.handOut(n.id, member.id, sessionKey, legacy);
       const resent = sent.filter((n) => n.attempts > 0);
@@ -433,19 +314,17 @@ export class Engine {
    */
   takeAnswers(member: MemberRow, p: { repoId: string; question: string; basisHints?: boolean }): TakeAnswersResponse {
     this.requireRepo(p.repoId);
-    const q = this.store.notice(p.question);
-    if (!q || q.repo_id !== p.repoId || q.type !== 'question') throw new ApiError(404, `找不到提问 ${normalizeText(p.question, true).slice(0, 40)}`);
-    if (q.sender_member_id !== member.id) throw new ApiError(403, '只能等自己发的提问的回答');
     return this.store.transaction(() => {
-      const answers = this.store
-        .pending(member.id, p.repoId)
-        .filter((n) => n.type === 'answer' && n.reply_to === q.id && (n.delivered_at === null || n.delivered_session === WAIT_SESSION));
+      const q = this.store.notice(p.question);
+      if (!q || q.repo_id !== p.repoId || q.type !== 'question') throw new ApiError(404, `找不到提问 ${normalizeText(p.question, true).slice(0, 40)}`);
+      if (q.sender_member_id !== member.id) throw new ApiError(403, '只能等自己发的提问的回答');
+      const answers = new Mailbox(this.store, member.id, p.repoId).answers(q.id, WAIT_SESSION);
       for (const n of answers) this.store.handOut(n.id, member.id, WAIT_SESSION, false);
-      const asked = this.store.recipientIds(q.id);
+      const asked = recipientPresence(this.store, q.id, p.repoId, this.store.now(-this.config.onlineWindowMs));
       return {
         text: answers.length > 0 ? renderBatch({ items: answers.map(toItem), budgetBytes: Infinity, now: this.store.clock(), basisHints: p.basisHints }).text : '',
         ids: answers.map((n) => n.id),
-        online: asked.some((id) => this.presence(id, p.repoId).online),
+        online: asked.some((p) => p.online),
         items: answers.map(toNoticeItem),
       };
     });
@@ -458,128 +337,8 @@ export class Engine {
    * 同一个 clientId 重发时返回已有的那条，不重复创建，也不占发送限额。
    */
   send(member: MemberRow, input: SendInput): SendResponse {
-    const repo = this.requireRepo(input.repoId);
-    if (input.clientId !== null) {
-      if (!/^[0-9a-f-]{8,64}$/i.test(input.clientId)) throw new ApiError(400, 'clientId 格式不对');
-      const dup = this.store.noticeByClientId(member.id, input.clientId);
-      if (dup) return this.sendResult(dup);
-    }
-    // 旧发件箱里的 payload 也照收：question、answer 原样，其余一律当作消息
-    let type: NoticeType = input.type === 'question' ? 'question' : input.type === 'answer' ? 'answer' : 'message';
-    if (input.replyTo) type = 'answer';
-    if (type === 'answer' && !input.replyTo) throw new ApiError(400, '回答要写明回的是哪一条提问（replyTo）');
-
-    if (input.summary !== undefined && input.summary !== null && typeof input.summary !== 'string') throw new ApiError(400, 'summary 必须是字符串');
-    const summary = typeof input.summary === 'string' ? input.summary.trimEnd() : '';
-    const length = [...summary].length;
-    if (length > MAX_SUMMARY_CHARS) throw new ApiError(413, `说明最多 ${MAX_SUMMARY_CHARS} 字，这条有 ${length} 字：请精简后重发`);
-    if (input.claims !== undefined && input.claims !== null && !Array.isArray(input.claims)) throw new ApiError(400, 'claims 必须是数组');
-    const rawClaims = Array.isArray(input.claims) ? (input.claims as unknown[]) : [];
-    if (rawClaims.length > MAX_CLAIMS) throw new ApiError(413, `声明最多 ${MAX_CLAIMS} 条，这条有 ${rawClaims.length} 条：只列最要紧的`);
-    for (const c of rawClaims) {
-      const why = claimError(c);
-      if (why) throw new ApiError(400, why);
-    }
-    // 只留这三个字段，多出来的不入库
-    const claims = rawClaims.map((c) => {
-      const { file, symbol, change } = c as Claim;
-      return { file, symbol, change };
-    });
-    if (summary.trim() === '' && (type !== 'message' || claims.length === 0)) throw new ApiError(400, type === 'message' ? '缺少说明（--summary）' : '缺少内容');
-
-    const { to, replyTo } = type === 'answer' ? this.answerTarget(member, repo.id, input.replyTo as string) : { to: this.namedRecipients(member, input.to), replyTo: null };
-    const via: NoticeVia | null = VIAS.includes(input.via as NoticeVia) ? (input.via as NoticeVia) : null;
-    if (input.basis !== undefined && input.basis !== null && !BASES.includes(input.basis as Basis)) {
-      throw new ApiError(400, `basis 必须是 ${BASES.join('、')} 之一`);
-    }
-    // 只有回答有依据：提问和消息带了也不存
-    const basis = type === 'answer' ? ((input.basis as Basis | null | undefined) ?? null) : null;
-
-    const reasons = reviewMessage([summary, ...claims.map((c) => `${c.file}#${c.symbol}`)], this.policy().allowDomains);
-    if (reasons.length > 0) {
-      this.event('notice_rejected', { from: member.name, type, reasons });
-      throw new ApiError(422, rejectionMessage(reasons));
-    }
-
-    // 发送方的会话属于别人时不算（会话号冲突），按成员限流
-    const owner = input.sessionKey ? this.store.session(input.sessionKey)?.member_id : undefined;
-    const sessionKey = input.sessionKey && (owner === undefined || owner === member.id) ? input.sessionKey : null;
-    const since = this.store.now(-this.config.sendWindowMs);
-    const minutes = Math.round(this.config.sendWindowMs / 60_000);
-    if (this.store.sentSince(member.id, sessionKey, since) >= this.config.sendLimit) {
-      throw new ApiError(429, `发送太频繁：同一个会话 ${minutes} 分钟内最多发 ${this.config.sendLimit} 条，请稍后再发`);
-    }
-    if (this.store.sentByMemberSince(member.id, since) >= this.config.memberSendLimit) {
-      throw new ApiError(429, `发送太频繁：同一个人 ${minutes} 分钟内最多发 ${this.config.memberSendLimit} 条，请稍后再发`);
-    }
-
-    const n = this.store.transaction(() =>
-      this.store.insertNotice(
-        {
-          id: newId('n'),
-          repo_id: repo.id,
-          sender_member_id: member.id,
-          sender_session_id: sessionKey,
-          type,
-          summary,
-          claims,
-          to_names: to.map((m) => m.name),
-          reply_to: replyTo,
-          client_id: input.clientId,
-          created_at: this.store.now(),
-          via,
-          basis,
-        },
-        to.map((m) => m.id),
-      ),
-    );
-    this.event('notice_sent', { id: n.id, type, from: member.name, to: n.to_names, ...(via ? { via } : {}), ...(basis ? { basis } : {}) });
-    return this.sendResult(n);
-  }
-
-  /** 点名的收件人：必须写，名字必须都存在；写了自己的话去掉自己。 */
-  private namedRecipients(member: MemberRow, names: string[]): MemberRow[] {
-    const wanted = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
-    if (wanted.length === 0) throw new ApiError(400, '没写发给谁：用 --to 成员名 点名（可以写多次）');
-    const all = this.store.members();
-    const unknown = wanted.filter((n) => !all.some((m) => m.name === n));
-    if (unknown.length > 0) {
-      const list = (xs: string[]) => xs.map((x) => normalizeText(x, true)).join('、');
-      throw new ApiError(400, `找不到成员：${list(unknown)}。现有成员：${list(all.map((m) => m.name))}`);
-    }
-    const to = wanted.map((n) => all.find((m) => m.name === n) as MemberRow).filter((m) => m.id !== member.id);
-    if (to.length === 0) throw new ApiError(400, '不能只发给你自己');
-    return to;
-  }
-
-  /** 回答：只有被问到的人能回答，收件人是提问的人。同一条提问可以回答多次（用于更正）。 */
-  private answerTarget(member: MemberRow, repoId: string, questionId: string): { to: MemberRow[]; replyTo: string } {
-    const q = this.store.notice(questionId);
-    if (!q || q.repo_id !== repoId || q.type !== 'question') throw new ApiError(404, `找不到提问 ${normalizeText(questionId, true).slice(0, 40)}`);
-    if (!this.store.isRecipient(q.id, member.id)) throw new ApiError(403, '只有被问到的人才能回答这条提问');
-    const asker = this.store.member(q.sender_member_id);
-    if (!asker) throw new ApiError(404, '找不到提问的人');
-    return { to: [asker], replyTo: q.id };
-  }
-
-  private sendResult(n: Notice): SendResponse {
-    const recipients = this.store.recipientIds(n.id).flatMap((id) => this.store.member(id) ?? []);
-    return {
-      id: n.id,
-      recipients: recipients.map((m) => m.name),
-      presence: recipients.map((m) => ({ name: m.name, ...this.presence(m.id, n.repo_id) })),
-    };
-  }
-
-  /** 成员在这个仓库里在不在线：有会话没结束、并且最近 30 分钟内有活动。 */
-  presence(memberId: string, repoId: string): Omit<Presence, 'name'> {
-    const row = this.store.get<{ last: string | null; online: number | null }>(
-      'SELECT MAX(last_seen_at) AS last, MAX(ended_at IS NULL AND last_seen_at >= ?) AS online FROM sessions WHERE member_id = ? AND repo_id = ?',
-      this.store.now(-this.config.onlineWindowMs),
-      memberId,
-      repoId,
-    );
-    return { online: row?.online === 1, lastSeenAt: row?.last ?? null };
+    this.requireRepo(input.repoId);
+    return dispatch(this, member, input);
   }
 
   // —— 队友概况 ——
@@ -613,24 +372,14 @@ export class Engine {
     const n = this.store.notice(id);
     if (!n || n.repo_id !== repoId) throw new ApiError(404, `找不到通知 ${shown}`);
     if (n.sender_member_id !== member.id && !this.store.isRecipient(n.id, member.id)) throw new ApiError(403, '只能查自己发的或者收到的通知');
-    let target: Notice = n;
     if (n.type === 'question') {
       if (n.sender_member_id !== member.id) throw new ApiError(400, `${shown} 是别人问你的提问，不是事实`);
-      const answer = this.store.get<{ id: string }>("SELECT id FROM notices WHERE reply_to = ? AND type = 'answer' ORDER BY created_at DESC, rowid DESC LIMIT 1", n.id);
+      const answer = new Mailbox(this.store, member.id, repoId).latestAnswer(n.id);
       if (!answer) throw new ApiError(404, `提问 ${shown} 还没有回答`);
-      target = this.store.notice(answer.id) as Notice;
+      return toNoticeItem(answer);
     }
-    const question = target.reply_to ? this.store.notice(target.reply_to) : undefined;
-    const sender = this.store.member(target.sender_member_id);
-    return toNoticeItem({
-      ...target,
-      sender_name: sender?.name ?? null,
-      question: question?.summary ?? null,
-      asker_session: null,
-      delivered_at: null,
-      delivered_session: null,
-      attempts: 0,
-    });
+    const question = n.reply_to ? this.store.notice(n.reply_to) : undefined;
+    return toNoticeItem({ ...n, sender_name: this.store.member(n.sender_member_id)?.name ?? null, question: question?.summary ?? null, attempts: 0 });
   }
 
   /**
@@ -639,7 +388,7 @@ export class Engine {
    */
   inbox(member: MemberRow, repoId: string, all: boolean, basisHints = true): InboxResponse {
     this.requireRepo(repoId);
-    const rows = all ? this.store.received(member.id, repoId, this.store.now(-INBOX_WINDOW_MS)) : this.store.pending(member.id, repoId).filter((n) => n.delivered_at === null);
+    const rows = new Mailbox(this.store, member.id, repoId).inbox(all ? this.store.now(-INBOX_WINDOW_MS) : null);
     if (rows.length === 0) return { text: all ? '最近 7 天没有收到消息。' : '没有还没送到的消息。', count: 0 };
     return { text: renderBatch({ items: rows.map(toItem), budgetBytes: Infinity, now: this.store.clock(), basisHints }).text, count: rows.length };
   }

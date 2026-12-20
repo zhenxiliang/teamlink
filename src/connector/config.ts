@@ -19,6 +19,7 @@ export interface RepoConfig {
 }
 
 export const REPO_CONFIG = '.teamlink.json';
+export const FACTS_DIR = 'docs/team-facts';
 
 /** 本机的 teamlink 目录：身份、启动脚本、装好的连接器、hook-errors.log 都在这里。 */
 export function teamlinkHome(): string {

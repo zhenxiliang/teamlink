@@ -102,7 +102,7 @@ const MAX_ITEMS = 500;
 
 function isItem(x: unknown): x is NoticeItem {
   const i = x as NoticeItem;
-  return Boolean(i) && typeof i.id === 'string' && typeof i.type === 'string' && typeof i.sender === 'string' && typeof i.summary === 'string';
+  return Boolean(i) && typeof i.id === 'string' && typeof i.type === 'string' && typeof i.sender === 'string' && typeof i.summary === 'string' && typeof i.createdAt === 'string';
 }
 
 function loadItems(root: string): NoticeItem[] {
@@ -110,13 +110,18 @@ function loadItems(root: string): NoticeItem[] {
   return Array.isArray(all) ? all.filter(isItem) : [];
 }
 
+const newestFirst = (a: NoticeItem, b: NoticeItem) => a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
+
 /** 存一批送到的消息的结构化内容（最新的在最前面；重发的同一条只留一份）。 */
 export function saveItems(root: string, items: unknown[]): void {
   const fresh = items.filter(isItem);
   if (fresh.length === 0) return;
   withLock(join(root, '.team', '.notices.lock'), () => {
-    const ids = new Set(fresh.map((i) => i.id));
-    const next = [...fresh, ...loadItems(root).filter((i) => !ids.has(i.id))].slice(0, MAX_ITEMS);
+    // 服务器同一毫秒按写入顺序送（原文在前，更正在后）。Map 更新已有 ID 不换位置，
+    // 所以重发不会把旧答案挪到更正前面；再按创建时间稳定排序，先排好再截断。
+    const byId = new Map(loadItems(root).reverse().map((item) => [item.id, item]));
+    for (const item of fresh) byId.set(item.id, item);
+    const next = [...byId.values()].reverse().sort(newestFirst).slice(0, MAX_ITEMS);
     writeAtomic(join(root, NOTICES_FILE), `${JSON.stringify(next, null, 1)}\n`);
   });
   try {
@@ -135,6 +140,6 @@ export function findItem(root: string, id: string): NoticeItem | null {
   const exact = all.find((i) => i.id === id);
   if (exact) return exact;
   const answers = all.filter((i) => i.type === 'answer' && i.replyTo?.id === id);
-  answers.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+  answers.sort(newestFirst); // 兼容旧版未排序的存档
   return answers[0] ?? null;
 }

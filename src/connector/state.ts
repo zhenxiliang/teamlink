@@ -147,21 +147,17 @@ export function forgetLastSession(dir: string, tool: Tool, sessionId: string): v
   });
 }
 
-/** 这个工作区里还没结束的会话，最近活动的在最前面（只读，命令行在沙箱里调用它）。 */
-export function openSessions(root: string): SessionRef[] {
-  const dir = stateDirOf(root);
-  return dir ? readSessions(join(dir, 'last-session.json')) : [];
-}
-
 /**
- * notify、ask、reply 归属的会话：最近活动的那个。同一个工作区里还有别的会话 10 分钟内活动过时分不清是哪一个，返回 null：
- * 按成员限流，回答也不留给某一个会话（谁先来给谁），免得锁给了没提问的那个。只读，不创建目录：命令行在沙箱里调用它。
+ * 一次发送只解析一次 worktree、读取一次会话列表。10 分钟内还有别的会话时，
+ * 分不清发送人在哪个会话里，回答不绑定会话，但补发仍要知道有会话在工作。
  */
-export function loadLastSession(root: string): SessionRef | null {
-  const [first, ...others] = openSessions(root);
-  if (!first) return null;
+export function sendingState(root: string) {
+  const dir = stateDirOf(root);
+  const sessions = dir ? readSessions(join(dir, 'last-session.json')) : [];
+  const [first, ...others] = sessions;
   const now = Date.now();
-  return others.some((s) => now - Date.parse(s.at) < SHARED_MS) ? null : first;
+  const last = !first || others.some((s) => now - Date.parse(s.at) < SHARED_MS) ? null : first;
+  return { dir, sessions, last };
 }
 
 // —— 成员名单：每次送达类 hook 服务器都给，命令行据此当场校验 --to ——
@@ -180,10 +176,9 @@ export function saveMembers(dir: string, server: string, members: string[]): voi
 }
 
 /** 没有名单（还没开过工，或者是别的服务器的名单）时返回 null：交给服务器判断。 */
-export function loadMembers(root: string, server: string): string[] | null {
-  const dir = stateDirOf(root);
+export function loadMembers(dir: string | null, server: string): Set<string> | null {
   const m = dir ? readJson<MembersFile>(join(dir, 'members.json')) : null;
-  return m && m.server === server && Array.isArray(m.members) ? m.members.filter((x) => typeof x === 'string') : null;
+  return m && m.server === server && Array.isArray(m.members) ? new Set(m.members.filter((x) => typeof x === 'string')) : null;
 }
 
 // —— 退避：hook 连不上服务器（连接失败、超时）以后 60 秒内不联网。只有 hook 写，命令行只读 ——

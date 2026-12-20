@@ -9,34 +9,32 @@ import { createServer as createTlsServer } from 'node:https';
 import type { TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { verifyRequest } from '../shared/crypto.ts';
-import { DEVICE_UNKNOWN, FEATURES_BASIS, FEATURES_HEADER, PROTOCOL, PROTOCOL_HEADER, TOOLS, type LegacyInboxResponse, type Tool } from '../shared/protocol.ts';
-import type { DeviceRow, MemberRow } from './db.ts';
-import { ApiError, type Engine } from './engine.ts';
+import { ENDPOINTS } from '../shared/endpoints.ts';
+import { DEVICE_UNKNOWN, FEATURES_BASIS, FEATURES_HEADER, PROTOCOL, PROTOCOL_HEADER, type LegacyInboxResponse } from '../shared/protocol.ts';
+import { createRoutes, join, jsonObject } from './routes.ts';
+import type { MemberRow } from './db.ts';
+import type { Engine } from './engine.ts';
+import { ApiError } from './service.ts';
 
 const MAX_BODY = 1024 * 1024;
 const CLOCK_SKEW_MS = 5 * 60_000;
-
-interface Ctx {
-  member: MemberRow;
-  device: DeviceRow;
-  body: Record<string, unknown>;
-  query: URLSearchParams;
-  /** 这个连接器认不认得 reply --basis 和 teamlink fact（按它报的功能版本）：不认得的，注入里按 0.2 的写法提示。 */
-  basisHints: boolean;
-}
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {
+      if (size > MAX_BODY) return; // 超过上限以后只排空，不再缓存
       size += c.length;
       if (size > MAX_BODY) {
+        chunks.length = 0;
+        // 不能 destroy 请求：和响应共用连接，客户端会收到断线而不是 413。
         reject(new ApiError(413, '请求体太大'));
-        req.destroy();
       } else chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => {
+      if (size <= MAX_BODY) resolve(Buffer.concat(chunks, size).toString('utf8'));
+    });
     req.on('error', reject);
   });
 }
@@ -46,31 +44,6 @@ function send(res: ServerResponse, status: number, body: unknown, type = 'applic
   res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', [PROTOCOL_HEADER]: String(PROTOCOL) });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
-
-const str = (v: unknown, name: string): string => {
-  if (v === undefined || v === null || v === '') throw new ApiError(400, `缺少 ${name}`);
-  if (typeof v !== 'string') throw new ApiError(400, `${name} 必须是字符串`);
-  return v;
-};
-
-const optStr = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
-
-const tool = (v: unknown): Tool => {
-  if (!TOOLS.includes(v as Tool)) throw new ApiError(400, `tool 必须是 ${TOOLS.join(' / ')}`);
-  return v as Tool;
-};
-
-/** 会话号来自 AI 工具（一般是 UUID），会存成会话表的主键。 */
-const sessionId = (v: unknown): string => {
-  const s = str(v, 'sessionId');
-  if (s.length > 256) throw new ApiError(400, 'sessionId 太长');
-  return s;
-};
-
-const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : typeof v === 'string' ? [v] : []);
-
-/** 送达确认：数组里的通知号；没带这个字段（旧连接器）返回 undefined，服务器据此不等确认。 */
-const acksOf = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length <= 64) : undefined);
 
 const INSTALL_SCRIPT = fileURLToPath(new URL('./install.sh', import.meta.url));
 const APP_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -126,7 +99,7 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
   // 防重放：签名在有效期内只能用一次
   const seen = new Map<string, number>();
 
-  function authenticate(req: IncomingMessage, path: string, raw: string): { member: MemberRow; device: DeviceRow } {
+  function authenticate(req: IncomingMessage, path: string, raw: string): MemberRow {
     const deviceId = req.headers['x-tl-device'];
     const ts = req.headers['x-tl-ts'];
     const sig = req.headers['x-tl-sig'];
@@ -140,73 +113,20 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
     if (!device) throw new ApiError(401, `${DEVICE_UNKNOWN}：找管理员要一个邀请码，重新运行接入命令`);
     if (!verifyRequest(device.public_key, req.method ?? 'GET', path, ts, raw, sig)) throw new ApiError(401, '签名无效');
     const now = store.clock();
-    for (const [k, exp] of seen) if (exp < now) seen.delete(k);
+    // 固定保留期，按到达次序只清掉过期前缀，不在每个请求上遍历整个窗口。
+    // 系统时间回拨最多让后面的条目多留一会儿，不提前丢弃。
+    for (const [key, expires] of seen) {
+      if (expires >= now) break;
+      seen.delete(key);
+    }
     if (seen.has(sig)) throw new ApiError(401, '重复的请求');
     seen.set(sig, now + 2 * CLOCK_SKEW_MS);
     const member = store.member(device.member_id);
     if (!member) throw new ApiError(401, '成员不存在');
-    return { member, device };
+    return member;
   }
 
-  /** 送达类请求的会话标识，和连接器带来的送达确认。 */
-  const sessionOf = (body: Record<string, unknown>) => ({
-    repoId: str(body.repoId, 'repoId'),
-    tool: tool(body.tool),
-    sessionId: sessionId(body.sessionId),
-    acks: acksOf(body.acks),
-  });
-
-  /** 发消息、取回答时带的会话（可选）：没带、工具不认识（旧版的 generic）就返回 null。 */
-  const sessionKeyOf = (body: Record<string, unknown>): string | null => {
-    const sid = optStr(body.sessionId);
-    return TOOLS.includes(body.tool as Tool) && sid && sid.length <= 256 ? `${body.tool as Tool}:${sid}` : null;
-  };
-
-  type Handler = (ctx: Ctx) => unknown;
-  const routes: Record<string, Handler> = {
-    'GET /api/v2/whoami': ({ member }) => ({ member: { id: member.id, name: member.name } }),
-
-    'GET /api/v2/repos': () => store.repos().map(({ id, url }) => ({ id, url })),
-
-    'POST /api/v2/sessions/start': ({ member, body, basisHints }) => engine.deliver(member, { ...sessionOf(body), kind: 'start', basisHints }),
-
-    'POST /api/v2/activity': ({ member, body, basisHints }) => engine.deliver(member, { ...sessionOf(body), kind: 'activity', basisHints }),
-
-    'POST /api/v2/sessions/stop-check': ({ member, body, basisHints }) => engine.deliver(member, { ...sessionOf(body), kind: 'stop', basisHints }),
-
-    'POST /api/v2/acks': ({ member, body }) => {
-      engine.ack(member, acksOf(body.acks));
-      return { ok: true };
-    },
-
-    'POST /api/v2/sessions/end': ({ member, body }) => {
-      engine.endSession(member, tool(body.tool), sessionId(body.sessionId), acksOf(body.acks));
-      return { ok: true };
-    },
-
-    // 旧发件箱里的 payload 也走这里：branch、base、head 这些多出来的字段不读
-    'POST /api/v2/notices': ({ member, body }) =>
-      engine.send(member, {
-        repoId: str(body.repoId, 'repoId'),
-        // 会话用来限流、把回答留给提问的会话：没带就按成员限流
-        sessionKey: sessionKeyOf(body),
-        type: body.type,
-        summary: body.summary,
-        claims: body.claims,
-        to: strings(body.to),
-        replyTo: optStr(body.replyTo),
-        clientId: optStr(body.clientId),
-        via: body.via,
-        basis: body.basis,
-      }),
-
-    'POST /api/v2/answers/take': ({ member, body, basisHints }) =>
-      engine.takeAnswers(member, { repoId: str(body.repoId, 'repoId'), question: str(body.question, 'question'), basisHints }),
-
-    'GET /api/v2/notice': ({ member, query }) => engine.lookup(member, str(query.get('repoId'), 'repoId'), str(query.get('id'), 'id')),
-
-    'GET /api/v2/inbox': ({ member, query, basisHints }) => engine.inbox(member, str(query.get('repoId'), 'repoId'), ['1', 'true'].includes(query.get('all') ?? ''), basisHints),
-  };
+  const routes = createRoutes(engine);
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // 请求行里的地址解析不了（比如 GET //[）：直接 400。不能抛到 try 外面，async 回调里没接住的异常会让进程退出
@@ -220,7 +140,7 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
       const path = url.pathname + url.search;
       const raw = req.method === 'GET' ? '' : await readBody(req);
 
-      if (req.method === 'GET' && url.pathname === '/healthz') return send(res, 200, { ok: true, protocol: PROTOCOL });
+      if (req.method === ENDPOINTS.health[0] && url.pathname === ENDPOINTS.health[1]) return send(res, 200, { ok: true, protocol: PROTOCOL });
       if (req.method === 'GET' && url.pathname === '/install.sh') {
         const server = serverAddress(req);
         if (!server) throw new ApiError(400, 'Host 不合法');
@@ -243,34 +163,26 @@ export function createApi(engine: Engine, tls?: TlsMaterial): Server {
       // 带协议头的是这一版的连接器，它只用 /api/v2/：旧路径带着协议头来，说明地址写错了
       if (current && url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/v2/')) throw new ApiError(404, '没有这个接口');
       // /api/join 只剩没带协议头的旧连接器会来：照常加入
-      if (req.method === 'POST' && (url.pathname === '/api/v2/join' || url.pathname === '/api/join')) {
-        const parsed = JSON.parse(raw || '{}') as unknown;
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ApiError(400, '请求体必须是 JSON 对象');
-        const body = parsed as Record<string, unknown>;
-        return send(
-          res,
-          200,
-          engine.join({ invite: str(body.invite, 'invite'), name: str(body.name, 'name'), publicKey: str(body.publicKey, 'publicKey'), deviceName: optStr(body.deviceName) }),
-        );
+      if (req.method === ENDPOINTS.join[0] && (url.pathname === ENDPOINTS.join[1] || url.pathname === '/api/join')) {
+        return send(res, 200, join(engine, jsonObject(raw)));
       }
       if (!url.pathname.startsWith('/api/')) throw new ApiError(404, '没有这个接口');
 
-      const { member, device } = authenticate(req, path, raw);
+      const member = authenticate(req, path, raw);
       const route = `${req.method} ${url.pathname}`;
       if (!current) return legacy(req, res, route);
-      const handler = routes[route];
+      const handler = routes.get(route);
       if (!handler) throw new ApiError(404, '没有这个接口');
-      const body = raw ? (JSON.parse(raw) as unknown) : {};
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, '请求体必须是 JSON 对象');
+      const body = jsonObject(raw);
       // 送达类接口在这里同步地选条目、记送达，然后才写响应：中间没有 await
       // 功能版本头只影响注入里的命令写法（不在签名里也无妨）：没带、不是数字的都当 0.2
       const basisHints = Number(req.headers[FEATURES_HEADER]) >= FEATURES_BASIS;
-      send(res, 200, handler({ member, device, body: body as Record<string, unknown>, query: url.searchParams, basisHints }));
+      send(res, 200, handler({ member, body, query: url.searchParams, basisHints }));
     } catch (e) {
-      const status = e instanceof ApiError ? e.status : e instanceof SyntaxError ? 400 : 500;
+      const status = e instanceof ApiError ? e.status : 500;
       if (status === 500) engine.event('server_error', { path: url.pathname, error: e instanceof Error ? (e.stack ?? e.message) : String(e) });
       if (res.headersSent) return void res.destroy();
-      send(res, status, { error: e instanceof SyntaxError ? `请求体不是合法的 JSON：${e.message}` : e instanceof Error ? e.message : String(e) });
+      send(res, status, { error: e instanceof ApiError ? e.message : '服务器内部错误' });
     }
   };
   return tls ? createTlsServer({ cert: tls.cert, key: tls.key }, handle) : createServer(handle);
