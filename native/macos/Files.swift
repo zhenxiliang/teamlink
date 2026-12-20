@@ -66,6 +66,11 @@ private func readLocal(_ path: String, limit: Int) throws -> Any {
 
 private func atomic(_ path: String, _ data: Data, _ mode: Int, exclusive: Bool) throws {
     try checkPath(path)
+    var old = stat()
+    if lstat(path, &old) == 0 && old.st_nlink > 1 {
+        // An atomic replacement would silently split AGENTS.md / CLAUDE.md.
+        throw Failure("文件有多个硬链接，未替换：\(path)。请先保留原件并确认共享方式。", 409)
+    }
     try makeDir((path as NSString).deletingLastPathComponent)
     let tmp = path + ".tmp-" + UUID().uuidString.lowercased()
     let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -92,9 +97,13 @@ private func git(_ args: [String], cwd: String) throws -> Any {
     p.standardInput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     p.standardOutput = out
+    // waitUntilExit spins a run loop in polling intervals. Hook invocations
+    // are short-lived: wait for the actual termination event instead.
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
     try p.run()
     let response = out.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
+    done.wait()
     guard p.terminationStatus == 0, let text = String(data: response, encoding: .utf8) else { return NSNull() }
     return text.trimmingCharacters(in: .newlines)
 }

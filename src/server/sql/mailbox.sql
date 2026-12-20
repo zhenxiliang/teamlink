@@ -76,9 +76,12 @@ row_number() OVER (PARTITION BY n.rowid ORDER BY r.rowid) AS slot
 FROM recipients r JOIN notices n ON n.id = r.notice_id JOIN members m ON m.id = r.member_id
 WHERE r.acked_at IS NULL AND @scope
 ), grouped AS (
-SELECT ord, repo_id, sender_member_id, created_at, count(*) AS recipients,
-json_group_array(name ORDER BY slot) FILTER (WHERE slot <= 3) AS names
-FROM pending GROUP BY ord
+SELECT ord, repo_id, sender_member_id, created_at, recipients, names FROM (
+  SELECT ord, repo_id, sender_member_id, created_at, slot,
+         count(*) OVER (PARTITION BY ord) AS recipients,
+         json_group_array(name) OVER (PARTITION BY ord ORDER BY slot ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) AS names
+  FROM pending
+) WHERE slot = 1
 ), preview AS (
 SELECT *, count(*) OVER owner AS total,
 row_number() OVER (owner ORDER BY created_at, ord) AS position

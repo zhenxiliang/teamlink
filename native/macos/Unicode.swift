@@ -5,7 +5,11 @@ import Foundation
 private var expressions = [String:NSRegularExpression]()
 private func compiled(_ p: String) throws -> NSRegularExpression {
     if let known = expressions[p] { return known }
-    let compiled = try NSRegularExpression(pattern: p)
+    // The shared contract uses JS word boundaries, which count only ASCII
+    // letters, digits and "_". ICU treats Han characters as word characters
+    // too, otherwise skipping a URL immediately following Chinese text.
+    let boundary = #"(?-i:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))"#
+    let compiled = try NSRegularExpression(pattern: p.replacingOccurrences(of: #"\b"#, with: boundary))
     expressions[p] = compiled
     return compiled
 }
