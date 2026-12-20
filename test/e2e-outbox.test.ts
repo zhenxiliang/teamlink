@@ -668,3 +668,34 @@ test('同一个工作区里同时开着几个会话：命令行分不清自己�
   await postTool(bob, 'bob-d', 'codex');
   assert.deepEqual(outbox(bob), []);
 });
+
+test('手动 sync：保留原件，明确退回、补发和剩余条数；不会签发已被 Git 跟踪的队列', async () => {
+  fresh();
+  const dev=worktreeOf(devs.alice,'manual-sync');
+  const before=noticeCount();
+  setBackoff(dev);
+  for (const text of ['手动补发第一条','手动补发第二条']) {
+    await as(dev,'notify','--to','bob','--summary',text);
+  }
+  assert.equal(noticeCount(),before);
+  assert.equal(outbox(dev).length,2);
+  assert.match(await offline(()=>fails(dev,'sync')),/待发 2 条/);
+  assert.equal(outbox(dev).length,2);
+  assert.equal(noticeCount(),before);
+  assert.match(await as(dev,'sync'),/成功 2 条，退回 0 条，待发 0 条/);
+  assert.equal(noticeCount(),before+2);
+  assert.equal(latestNotice().summary,'手动补发第二条');
+  assert.ok(!hasBackoff(dev));
+  assert.match(await as(dev,'sync'),/成功 0 条/);
+  assert.match(await fails(dev,'sync','--unknown'),/用法/);
+  const bad=join(dev.dir,'.team/outbox/1000000000001-bad.json');
+  writeFileSync(bad,'{invalid');
+  assert.match(await fails(dev,'sync'),/退回 1 条/);
+  assert.equal(readFileSync(join(dev.dir,'.team/outbox/failed/1000000000001-bad.json'),'utf8'),'{invalid');
+  const tracked=saveToOutbox(dev.dir,{repoId,type:'message',to:['bob'],summary:'这个文件是测试材料，不准补发'});
+  sh(dev.dir,'add','-f','--',tracked);
+  assert.match(await fails(dev,'sync'),/Git/);
+  await postTool(dev,'manual');
+  assert.equal(noticeCount(),before+2);
+  assert.ok(existsSync(tracked));
+});

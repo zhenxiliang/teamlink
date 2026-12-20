@@ -8,6 +8,8 @@ import { call, ClientError, NetworkError } from './client.ts';
 import { identityFor, readRepoConfig, REPO_CONFIG, repoRoot, worktree, type Worktree, type Identity, type RepoConfig } from './config.ts';
 import { factLine, FACTS_DIR, recordFact, relatedFacts, searchFacts } from './facts.ts';
 import { confirmAnswers, pollPort, sendPort } from './notify.ts';
+import { flushOutbox, outboxCounts } from './outbox.ts';
+import { clearBackoff } from './state.ts';
 import { originOf } from './origin.ts';
 import { findItem, latestBatches, NOTICES_FILE, RECEIVED_FILE } from './received.ts';
 
@@ -45,6 +47,21 @@ async function sourceOf(root: string, cfg: RepoConfig, identity: Identity, id: s
     if (e instanceof ClientError && e.status === 404 && e.message.includes('没有这个接口')) throw new Error(`服务器还不支持按通知号查（请管理员升级服务器）：${manual}`);
     throw e;
   }
+}
+
+/** An explicit retry must not depend on whether a hook is enabled. */
+export async function runSync(cwd: string, out: (s: string) => void): Promise<number> {
+  const { root, cfg, identity, stateDir } = context(cwd);
+  const r = await flushOutbox(root, cfg, identity, Date.now() + 30_000, stateDir);
+  const { pending } = outboxCounts(root);
+  const rejected = r.notes.filter(note => note.kind === 'rejected').length;
+  out(`补发成功 ${r.sent} 条，退回 ${rejected} 条，待发 ${pending} 条。`);
+  for (const note of r.notes) out(note.text);
+  if (r.networkError || r.stopped) throw new Error(r.networkError || r.stopped);
+  if (r.sent || rejected) clearBackoff(stateDir);
+  if (rejected) throw new Error('请检查 .team/outbox/failed/ 原件。');
+  if (pending) throw new Error('仍有消息在队列中，可能正由另一个会话补发。');
+  return 0;
 }
 
 export async function runMessage(

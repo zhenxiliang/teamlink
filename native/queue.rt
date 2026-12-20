@@ -134,5 +134,6 @@ pub fn sync(ctx:&Context)->Outcome {
     for note in result.a("notes"){line(note.s("text"))?;}
     if !result.s("hold").is_empty(){return Err(fail(503,result.s("hold")));}
     if result.n("rejected")>0{return Err(fail(422,"请检查 .team/outbox/failed/ 原件。"));}
+    if left.n("pending")>0{return Err(fail(409,"仍有消息在队列中，可能正由另一个会话补发。"));}
     Ok(V::Null)
 }

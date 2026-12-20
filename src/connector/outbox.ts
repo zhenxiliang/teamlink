@@ -2,18 +2,27 @@
 // 先把消息存在工作区的 .team/outbox/，由下一次 hook（在沙箱外运行）补发。服务器按 clientId 去重。
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NoticeType, Presence, SendResponse } from '../shared/protocol.ts';
 import { core } from '../runtime/bridge.ts';
 import { agoText } from '../shared/render.ts';
 import { call, ClientError, NetworkError } from './client.ts';
-import { excludeLocally, type Identity, type RepoConfig } from './config.ts';
+import { excludeLocally, git, type Identity, type RepoConfig } from './config.ts';
 import { markAnswer } from './received.ts';
 import { clearStuck, noteStuck, readJson, tryLock, withLock, writeAtomic, type FlushNote } from './state.ts';
 
 export const OUTBOX_DIR = '.team/outbox';
 const FAILED_DIR = `${OUTBOX_DIR}/failed`;
+
+// Never publish a checked-out fixture as the local user. The native
+// connector enforces the same boundary before each batch.
+function checkOutbox(root: string): void {
+  for (const rel of ['.team', OUTBOX_DIR, FAILED_DIR]) {
+    const st = lstatSync(join(root, rel), { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) throw new Error(`${rel} 必须是本机目录，不能是符号链接`);
+  }
+}
 
 interface QueueOwner {
   server: string;
@@ -26,6 +35,7 @@ export function queueOwner(cfg: RepoConfig, identity: Identity): QueueOwner {
 }
 
 export function saveToOutbox(root: string, payload: unknown, owner?: QueueOwner, commonDir?: string): string {
+  checkOutbox(root);
   // 没有编号的补上一个，重发时服务器才能去重
   const body = payload && typeof payload === 'object' && !('clientId' in payload) ? { ...payload, clientId: randomUUID() } : payload;
   // 进程共享的单调序号；仍使用旧版的毫秒前缀。先保留序号，写失败允许跳号。
@@ -57,6 +67,7 @@ export function saveToOutbox(root: string, payload: unknown, owner?: QueueOwner,
 
 /** 发件箱里待补发的和 failed/ 里的条数（teamlink status 用）。 */
 export function outboxCounts(root: string): { pending: number; failed: number } {
+  checkOutbox(root);
   const count = (d: string) => (existsSync(d) ? readdirSync(d).filter((f) => f.endsWith('.json')).length : 0);
   return { pending: count(join(root, OUTBOX_DIR)), failed: count(join(root, FAILED_DIR)) };
 }
@@ -114,6 +125,7 @@ interface Payload {
 const typeOf = (p: Payload): NoticeType => (typeof p.replyTo === 'string' && p.replyTo ? 'answer' : p.type === 'question' || p.type === 'answer' ? p.type : 'message');
 
 export interface FlushResult {
+  sent: number;
   /** 这一轮的结果：调用方先存进本地状态，由下一次能输出给 AI 的 hook 交出。 */
   notes: FlushNote[];
   /** 连不上服务器或者超时：本轮停了，调用方要设退避。这一轮服务器回过话以后才超时的不算（是补发的时间用完了）。 */
@@ -155,13 +167,18 @@ function restoreClaimed(dir: string): void {
  */
 export async function flushOutbox(root: string, cfg: RepoConfig, identity: Identity, deadline: number, stateDir?: string): Promise<FlushResult> {
   const dir = join(root, OUTBOX_DIR);
-  const result: FlushResult = { notes: [] };
+  checkOutbox(root);
+  const result: FlushResult = { sent: 0, notes: [] };
   // 没有待补发的：之前记下的“卡住”也不作数了
   const empty = () => {
     if (stateDir) quietly(() => clearStuck(stateDir));
     return result;
   };
   if (!existsSync(dir)) return empty();
+  if (!readdirSync(dir).some(name => name.endsWith('.json') || name.includes('.sending-'))) return empty();
+  if (git(root, ['ls-files','-z','--',OUTBOX_DIR]) !== '') {
+    return { ...result, stopped: '发件箱必须是未纳入 Git 的本机目录；本次未补发。' };
+  }
   restoreClaimed(dir);
   const names = readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
   if (names.length === 0) return empty();
@@ -177,6 +194,12 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
       const left = deadline - Date.now();
       if (left < 50) break; // 时间用完了，剩下的下次再发
       const path = join(dir, name);
+      const meta = lstatSync(path, { throwIfNoEntry: false });
+      if (!meta) continue;
+      if (!meta.isFile() || meta.size > 8*1024*1024) {
+        result.stopped = '发件箱含非普通文件或过大的文件，已保留原件。';
+        break;
+      }
       let payload: Payload;
       try {
         const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
@@ -244,6 +267,7 @@ export async function flushOutbox(root: string, cfg: RepoConfig, identity: Ident
       const decision = decide({ response: timedResponse(res) });
       if (decision.state !== 'sent') break;
       sent++;
+      result.sent = sent;
       rmSync(path, { force: true });
       mark('sent');
       if (decision.text) result.notes.push({ kind: 'offline', text: decision.text });
