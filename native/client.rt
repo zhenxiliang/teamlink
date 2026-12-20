@@ -176,7 +176,7 @@ fn status(ctx:&Context,json:bool)->Outcome {
     if !summary.get("toMe").nil()&&!summary.get("waiting").nil(){
         line(&format!("待我回答 {} 条，我在等 {} 条。详情：teamlink pending",summary.n("toMe"),summary.n("waiting")))?;
     }else{line("未能确认当前待答数量。")?;}
-    line(&format!("待发 {} 条，退回 {} 条。{}",counts.n("pending"),counts.n("failed"),if counts.n("pending")>0{"手动补发：teamlink sync"}else{""}))?;
+    line(&format!("待发 {} 条，退回 {} 条。{}",counts.n("pending"),counts.n("failed"),if counts.n("pending")>0{"手动补发：teamlink retry"}else{""}))?;
     if hooks.is_empty(){line("本工作区尚无 hook 运行记录；手动收件用 teamlink inbox。")?;}
     for h in hooks{line(&format!("hook：{}",h.str()))?;}
     Ok(summary)
@@ -187,7 +187,7 @@ pub fn run(cmd:&str,rest:&[String])->Outcome{
         "notify"=>args::parse(cmd,rest,&["track"],&["summary","type"],&["to","claim"],0)?,
         "inbox"=>args::parse(cmd,rest,&["all"],&[],&[],0)?,
         "status"=>args::parse(cmd,rest,&["json"],&[],&[],0)?,
-        "sync"=>args::parse(cmd,rest,&[],&[],&[],0)?,
+        "retry"=>args::parse(cmd,rest,&[],&[],&[],0)?,
         _=>obj!(),
     };
     let tree=Tree::find("")?;
@@ -203,7 +203,7 @@ pub fn run(cmd:&str,rest:&[String])->Outcome{
     if cmd=="facts"{return command::run(&mut Reader{tree},&opts);}
     let ctx=Context::open(tree)?;
     if cmd=="status"{return status(&ctx,opts.b("json"));}
-    if cmd=="sync"{return queue::sync(&ctx);}
+    if cmd=="retry"{return queue::retry(&ctx);}
     let mut client=Client{ctx,packet:V::Null,deadline:0,answer_ids:V::Null};
     command::run(&mut client,&opts)
 }

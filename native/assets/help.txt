@@ -7,7 +7,7 @@ TeamLink · 让团队里的 AI 问到人、等到答复、留下依据
   teamlink thread <通知号>           原话、送达和最新更正（只读）
   teamlink inbox [--all]             查看收件箱，不会替你确认送达
   teamlink status                    看身份、连接、待办和积压
-  teamlink sync                      网络恢复后，按原顺序补发
+  teamlink retry                      网络恢复后，按原顺序补发
 
 先查再问
   teamlink facts --check [--json]    已经记进仓库的回答有没有后续版本？只查，不修改文件

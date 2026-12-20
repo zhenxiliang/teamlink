@@ -38,7 +38,7 @@ AI 常用
   teamlink link [--repo-id <仓库 ID>] [--server <服务器地址>]   在仓库根目录写 ${REPO_CONFIG}（团队共用，可以提交）
   teamlink install [codex|claude]          装 hook 和 AGENTS.md 里的说明；不写就两个都装
   teamlink inbox [--all]                   看还没送到的消息；--all 看最近 7 天的全部（只看，不算送达）
-  teamlink sync                            按队列顺序手动补发，不依赖 hook
+  teamlink retry                            按队列顺序手动补发，不依赖 hook
   teamlink status                          检查身份、服务器、hook、node、发件箱`;
 
 /** 等标准输出里排着的内容都写出去。 */
@@ -95,10 +95,10 @@ export async function runCli(argv: string[], cwd = process.cwd(), print: (s: str
       const { runSetup } = await import('./setup.ts');
       return runSetup(cmd, rest, cwd, out);
     }
-    case 'sync': {
-      if (rest.length) throw new Error('用法：teamlink sync');
-      const { runSync } = await import('./messages.ts');
-      return runSync(cwd, out);
+    case 'retry': {
+      if (rest.length) throw new Error('用法：teamlink retry');
+      const { runRetry } = await import('./messages.ts');
+      return runRetry(cwd, out);
     }
     case 'status': {
       const { status } = await import('./status.ts');

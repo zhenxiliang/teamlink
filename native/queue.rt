@@ -1,5 +1,5 @@
 //! Durable per-worktree FIFO. A lost receipt never changes the idempotency key.
-//! Neither retry nor 'sync' forwards the local routing stamp to the network.
+//! Neither hook nor 'retry' forwards the local routing stamp to the network.
 use crate::{archive,fail,local::{self,Context},outgoing,platform::{call,line,mono,now},Outcome,V};
 
 const OUTBOX:&str=".team/outbox";
@@ -48,8 +48,8 @@ pub fn enqueue(ctx:&Context,packet:&V)->Outcome{
         call("write",obj!("path":path,"text":record.encode(),"new":true))
     })?;
     let _=archive::mark(ctx,packet,"queued","");
-    let queued="暂时连不上服务器：已暂存在 .team/outbox/，尚未送达。恢复连接后运行 teamlink sync，或由已启用的 hook 补发。";
-    let behind="前面还有消息未补发。这条已按顺序暂存，尚未送达。运行 teamlink sync 可一起补发。";
+    let queued="暂时连不上服务器：已暂存在 .team/outbox/，尚未送达。恢复连接后运行 teamlink retry，或由已启用的 hook 补发。";
+    let behind="前面还有消息未补发。这条已按顺序暂存，尚未送达。运行 teamlink retry 可一起补发。";
     Ok(obj!("installed":false,"texts":obj!("behind":behind,"missing":queued,"idle":queued,"queued":queued,"stuck":queued)))
 }
 
@@ -127,7 +127,7 @@ pub fn flush(ctx:&Context,deadline:i64)->Outcome{
     local::locked(&format!("{dir}/.flushing"),0,||drain(ctx,&dir,deadline))
 }
 
-pub fn sync(ctx:&Context)->Outcome {
+pub fn retry(ctx:&Context)->Outcome {
     let result=flush(ctx,mono()+30000)?;
     let left=counts(ctx)?;
     line(&format!("补发成功 {} 条，退回 {} 条，待发 {} 条。",result.n("sent"),result.n("rejected"),left.n("pending")))?;

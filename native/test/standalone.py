@@ -184,14 +184,16 @@ def acceptance(f):
     out = a.path/'.team/outbox'
     files = sorted(out.glob('*.json'))
     assert len(files)==2 and get_json(files[0])['clientId']!=get_json(files[1])['clientId']
-    a.cli('sync',code=1)
+    assert '不认识' in a.cli('sync',code=1)
+    assert files==sorted(out.glob('*.json'))
+    a.cli('retry',code=1)
     assert files==sorted(out.glob('*.json'))
     with f.server():
-        assert '成功 2 条' in a.cli('sync')
+        assert '成功 2 条' in a.cli('retry')
         pending=b.obj('pending')
         assert [p['summary'] for p in pending['items']]==['请确认验收时间','请确认复核时间']
         assert not list(out.glob('*.json'))
-        assert '成功 0 条' in a.cli('sync')
+        assert '成功 0 条' in a.cli('retry')
         assert b.obj('pending','--limit','1')['more']
         assert b.obj('pending','--limit','1','--page=2')['items'][0]['id']==pending['items'][1]['id']
         print('PASS 4/6  actual disconnect, durable FIFO, server restart on the same port and manual recovery')

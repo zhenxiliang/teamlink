@@ -48,13 +48,13 @@ impl Event {
     fn flush(&mut self)->Outcome {
         if self.down{return Ok(V::Null);}
         match queue::flush(&self.ctx,(self.deadline-100).min(mono()+1500)){
-            Err(e)=>{if e.status!=423{log("sync",e.status);}}
+            Err(e)=>{if e.status!=423{log("retry",e.status);}}
             Ok(r)=>{
                 let _=self.ledger.store(&self.ctx.tree,r.a("notes"));
                 if r.b("offline"){
                     self.down=true;
                     let _=queue::delay(&self.ctx,r.s("hold"));
-                }else if !r.s("hold").is_empty(){log("sync",r.n("status") as i32);}
+                }else if !r.s("hold").is_empty(){log("retry",r.n("status") as i32);}
             }
         }
         Ok(V::Null)

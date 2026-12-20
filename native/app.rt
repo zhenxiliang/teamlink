@@ -54,7 +54,7 @@ fn run(args: &[String]) -> Outcome {
             platform::line(&format!("{VERSION} · SQLite {} · CryptoKit OK",answer.s("sqlite")))
         }
         cmd @ ("join"|"link"|"setup")=> setup::run(cmd,&args[1..]),
-        cmd @ ("notify"|"ask"|"reply"|"pending"|"replies"|"thread"|"inbox"|"sync"|"facts"|"fact"|"status")=>client::run(cmd,&args[1..]),
+        cmd @ ("notify"|"ask"|"reply"|"pending"|"replies"|"thread"|"inbox"|"retry"|"facts"|"fact"|"status")=>client::run(cmd,&args[1..]),
         "server"=>server::run(&args[1..]),
         "install"=>install::run(&args[1..]),
         "hook"=>events::run(&args[1..]),

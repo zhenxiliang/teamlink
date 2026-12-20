@@ -157,7 +157,7 @@ class NativeContract(unittest.TestCase):
         pretend.write_text(json.dumps({'repoId':json.loads((a.path/'.teamlink.json').read_text())['repoId'],
                                      'type':'message','summary':'本地草稿','to':[b.name]}))
         sp.run(['/usr/bin/git','add','-f','--','.team/outbox/local.json'],cwd=a.path,env=a.env,check=True)
-        self.assertIn('Git',a.cli('sync',code=1))
+        self.assertIn('Git',a.cli('retry',code=1))
         a.hook('post-tool')
         self.assertTrue(pretend.is_file())
         self.assertNotIn('本地草稿',b.cli('inbox'))

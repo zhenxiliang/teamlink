@@ -122,12 +122,12 @@ try {
     assert.equal((await pending(b)).toMe,1);
     dropReceipt=false;
     writeFileSync(aFile,JSON.stringify(orig));
-    assert.match(await a.cli(['sync'],{code:1}),/切回/);
+    assert.match(await a.cli(['retry'],{code:1}),/切回/);
     assert.equal(queued().length,2);
     writeFileSync(aFile,JSON.stringify({...orig,server:proxyUrl}));
-    assert.match(await a.cli(['sync']),/成功 2 条/);
+    assert.match(await a.cli(['retry']),/成功 2 条/);
     assert.equal(queued().length,0);
-    assert.match(await a.cli(['sync']),/成功 0 条/);
+    assert.match(await a.cli(['retry']),/成功 0 条/);
     const seen=(await pending(b)).items.map(x=>x.summary);
     assert.deepEqual(seen.sort(),['等待补发乙','等待补发甲'].sort());
     assert.equal(engine.store.db.prepare("SELECT count(*) AS n FROM notices WHERE client_id=?").get(first.clientId).n,1);

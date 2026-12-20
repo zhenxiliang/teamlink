@@ -50,7 +50,7 @@ async function sourceOf(root: string, cfg: RepoConfig, identity: Identity, id: s
 }
 
 /** An explicit retry must not depend on whether a hook is enabled. */
-export async function runSync(cwd: string, out: (s: string) => void): Promise<number> {
+export async function runRetry(cwd: string, out: (s: string) => void): Promise<number> {
   const { root, cfg, identity, stateDir } = context(cwd);
   const r = await flushOutbox(root, cfg, identity, Date.now() + 30_000, stateDir);
   const { pending } = outboxCounts(root);

@@ -466,7 +466,7 @@ test('命令行：帮助按“AI 常用”“人用”两组列出，不列删�
   const human = help.indexOf('\n人用\n');
   assert.ok(ai > 0 && human > ai, help);
   for (const c of ['notify', 'ask', 'reply']) assert.match(help.slice(ai, human), new RegExp(`\\n {2}teamlink ${c} `), c);
-  for (const c of ['setup', 'join', 'link', 'install', 'inbox', 'status']) assert.match(help.slice(human), new RegExp(`\\n {2}teamlink ${c}\\b`), c);
+  for (const c of ['setup', 'join', 'link', 'install', 'inbox', 'retry', 'status']) assert.match(help.slice(human), new RegExp(`\\n {2}teamlink ${c}\\b`), c);
   assert.doesNotMatch(help, /teamlink (mcp|approvals|approve|reject|alerts|ack|subscribe|sync|token|hook|team)\b|--type|--email|--handle|--generic|--mcp/);
   assert.equal(await as(devs.alice, '--help'), help);
   const unknown = await cli(devs.alice, 'approvals');
