@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS notices (
 CREATE INDEX IF NOT EXISTS notices_session ON notices(sender_session_id, created_at);
 CREATE INDEX IF NOT EXISTS notices_created ON notices(created_at);
 CREATE INDEX IF NOT EXISTS notices_sender ON notices(sender_member_id, created_at);
+-- Cover only questions. Look up the signed member's asks in one repository
+-- before joining replies; do not index the body or every incoming notice.
+CREATE INDEX IF NOT EXISTS notices_asked ON notices(sender_member_id, repo_id, created_at, id) WHERE type = 'question';
 CREATE INDEX IF NOT EXISTS notices_reply ON notices(reply_to, created_at) WHERE type = 'answer';
 CREATE TABLE IF NOT EXISTS recipients (
   notice_id TEXT NOT NULL, member_id TEXT NOT NULL, delivered_at TEXT, delivered_session TEXT,

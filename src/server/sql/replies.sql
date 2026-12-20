@@ -3,12 +3,13 @@
 -- Rowid is insertion order, including ties and a clock adjustment. Do not
 -- copy arbitrary message bodies into window functions or temporary tables.
 WITH input(repo,me) AS (VALUES (?,?)),
+-- Fix the join order to walk the small question index first, not every receipt.
 latest AS (
   SELECT a.reply_to AS question_id, a.sender_member_id AS respondent,
          COUNT(*) AS versions, MAX(a.rowid) AS seq
-  FROM input p JOIN notices q ON q.sender_member_id=p.me AND q.repo_id=p.repo AND q.type='question'
-    JOIN notices a ON a.reply_to=q.id AND a.type='answer' AND a.repo_id=p.repo
-    JOIN recipients r ON r.notice_id=a.id AND r.member_id=p.me
+  FROM input p CROSS JOIN notices q ON q.sender_member_id=p.me AND q.repo_id=p.repo AND q.type='question'
+    CROSS JOIN notices a ON a.reply_to=q.id AND a.type='answer' AND a.repo_id=p.repo
+    CROSS JOIN recipients r ON r.notice_id=a.id AND r.member_id=p.me
   GROUP BY a.reply_to,a.sender_member_id
 ),
 classified AS MATERIALIZED (

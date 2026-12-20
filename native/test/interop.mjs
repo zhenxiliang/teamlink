@@ -12,21 +12,9 @@ const bin = resolve('bin/standalone/darwin-arm64/teamlink');
 const dir = mkdtempSync(join(tmpdir(),'native-interop-'));
 const engine = openEngine(join(dir,'server'),{log:()=>{}});
 const repoId = engine.addRepo('https://example.org/team/demo.git').id;
-async function standaloneServer(){
-  const {once}=await import('node:events');
-  const app=spawn(bin,['server','start','--data',join(dir,'server'),'--port','0'],{
-    env:{PATH:'/usr/bin:/bin',HOME:dir,TMPDIR:dir},stdio:['ignore','pipe','inherit']
-  });
-  const closed=once(app,'close');
-  const timeout=setTimeout(()=>app.kill(),15000);
-  const event=await Promise.race([once(app.stdout,'data'),closed]);
-  clearTimeout(timeout);
-  const url=String(event[0]).match(/http:\/\/127.0.0.1:\d+/)?.[0];
-  if(!url){app.kill();throw new Error('Missing native listener URL');}
-  return {url,close:async()=>{app.kill('SIGTERM');assert.deepEqual(await closed,[0,null]);}};
-}
+import { standaloneServer } from './host.mjs';
 const native=process.argv.includes('--native-server');
-const server=native?await standaloneServer():await startServer({engine,port:0});
+const server=native?await standaloneServer(join(dir,'server')):await startServer({engine,port:0});
 console.log('SERVER',native?'native Rattle':'portable protocol-2 host');
 const {url} = server;
 function read(p){return JSON.parse(readFileSync(p,'utf8'));}

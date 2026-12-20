@@ -190,10 +190,21 @@ function differential(current, old) {
 const saved = process.env.TEAMLINK_HOME;
 try {
   const current = await release(root, 'Rattle');
+  const mac = process.argv.includes('--mac') ? await import('../native/test/host.mjs') : null;
   for (const [version, sha, schema] of history) {
     const old = await checkout(version, sha);
     const data = join(scratch, 'server-' + version);
     assert.equal(await scenario(old, current, data), schema);
+    if (mac) {
+      mac.checkUpgrade(data,version,join(scratch,'upgrade-mac-'+version));
+      const nativeData = join(scratch,'native-server-'+version);
+      const nativeHost = {
+        label:'Mac-native',
+        main:{ openEngine:current.main.openEngine, startServer:()=>mac.standaloneServer(nativeData) },
+      };
+      assert.equal(await scenario(old,mac.client,join(scratch,'native-client-'+version)),schema);
+      assert.equal(await scenario(nativeHost,old,nativeData),3);
+    }
     checkUpgrade(current, old, data);
     if (version === '0.3.0') differential(current, old);
     await scenario(current, old, join(scratch, 'client-' + version));
